@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Leetify Bulk Demo Uploader
 // @namespace    denopeak.leetify.bulkupload
-// @version      3.5.3
+// @version      3.5.4
 // @author       ReeapeX
 // @homepageURL  https://github.com/ReeapeX/leetify-bulk-uploader
 // @supportURL   https://github.com/ReeapeX/leetify-bulk-uploader/issues
@@ -27,7 +27,7 @@
   'use strict';
 
   // Version kommt aus dem Header (@version) – nur noch an EINER Stelle pflegen
-  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.3'; } })();
+  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.4'; } })();
   // Muss ganz am Anfang passieren: die CSNADES-Extension entfernt ihre URL-Parameter kurz nach dem Laden
   const BOOT_URL = location.href;
   const BOOT_HISTLEN = history.length;
@@ -1352,7 +1352,7 @@
     panel.id = 'ldu-panel';
     if (GM_getValue('minimized', false)) panel.classList.add('min');
     panel.innerHTML = `
-      <div id="ldu-head"><span>⬆ Leetify Bulk Upload <span id="ldu-headstat" style="font-weight:400;opacity:.8"></span></span>
+      <div id="ldu-head"><span>⬆ Leetify Bulk Upload v${VERSION} <span id="ldu-headstat" style="font-weight:400;opacity:.8"></span></span>
         <span><span class="hbtn" id="ldu-help">?</span> <span class="hbtn" id="ldu-mini" title="Ein-/Ausklappen">–</span></span></div>
       <div id="ldu-body">
         <select id="ldu-mode">
