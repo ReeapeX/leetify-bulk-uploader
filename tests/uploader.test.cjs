@@ -9,32 +9,34 @@ after(async () => { await browser?.close(); });
 const row = '<a href="https://www.faceit.com/en/cs2/room/demo?leetifyExtension=importAndClose">Upload Demo</a>';
 const url = 'https://leetify.com/app/matches';
 
-async function setup(t, html = '', cfg = {}, storage = {}) {
+async function setup(t, html = '', cfg = {}, storage = {}, { worker = false, entryUrl = url } = {}) {
   const page = await browser.newPage();
   t.after(() => page.close());
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   t.after(() => assert.deepEqual(errors, []));
-  await page.route('**/*', route => route.request().url() === url
+  await page.route('**/*', route => route.request().url() === entryUrl
     ? route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<body>' + html + '</body>' }) : route.abort());
-  await page.clock.install({ time: new Date('2026-11-18T12:00:00') });
-  await page.clock.pauseAt(new Date('2026-11-18T12:01:00'));
-  await page.addInitScript(({ cfg, storage }) => {
+  if (!worker) await page.clock.install({ time: new Date('2026-11-18T12:00:00') });
+  if (!worker) await page.clock.pauseAt(new Date('2026-11-18T12:01:00'));
+  await page.addInitScript(({ cfg, storage, worker }) => {
     window.store = { cfg: { v3: true, autoRange: false, ...cfg }, tourDone: true, ...storage };
     window.tabs = [];
     window.unsafeWindow = window;
-    window.Worker = undefined; // Test the documented main-thread timer fallback.
+    if (!worker) window.Worker = undefined; // Test the documented main-thread timer fallback.
     window.GM_getValue = (k, d) => structuredClone(store[k] ?? d);
     window.GM_setValue = (k, v) => { store[k] = structuredClone(v); };
-    window.GM_addValueChangeListener = window.GM_notification = window.GM_registerMenuCommand = () => {};
+    window.listeners = {};
+    window.GM_addValueChangeListener = (k, fn) => { listeners[k] = fn; };
+    window.GM_notification = window.GM_registerMenuCommand = () => {};
     window.GM_openInTab = url => {
       const tab = { url, closed: false, close() { this.closed = true; this.onclose?.(); } };
       tabs.push(tab);
       return tab;
     };
-  }, { cfg, storage });
+  }, { cfg, storage, worker });
   await page.addInitScript({ path: path.resolve(__dirname, '../leetify-bulk-uploader.user.js') });
-  await page.goto(url);
+  await page.goto(entryUrl);
   return page;
 }
 const press = (p, name) => p.locator('#ldu-' + name).click({ timeout: 1800 });
@@ -242,4 +244,209 @@ for (const scenario of [
   await p.clock.runFor(18000);
   assert.equal(await p.locator('#range').inputValue(), scenario.expected);
   assert.equal(await opened(p), 1);
+});
+function datedRow(id, date, source = 'FACEIT') {
+  return '<tr><td>' + row.replace('/demo?', '/' + id + '?') + '</td><td>' + date + '</td><td>' + source + '</td></tr>';
+}
+test('Broken calendar processes only visible dated matches within the configured scope', async t => {
+  const html = '<table>' + datedRow('recent','12 hours ago') + datedRow('historic','2 weeks ago') +
+    datedRow('unknown','?') + datedRow('other','today','Premier') + '</table>';
+  const p = await setup(t, html, { autoRange: true, daysBack: 7, minDelay: 1, maxDelay: 1 });
+  await press(p, 'start');
+  await p.clock.runFor(30000);
+  assert.deepEqual(await p.evaluate(() => tabs.map(tab => new URL(tab.url).pathname)), ['/en/cs2/room/recent']);
+  await p.evaluate(() => tabs[0].close());
+  await p.clock.runFor(3000);
+  assert.match(await p.locator('#ldu-log').innerText(), /unvollständig/i);
+});
+test('Relative age filters reject weeks-old demos alongside absolute dates', async t => {
+  const p = await setup(t, '<table>'+datedRow('weeks','2 weeks ago')+datedRow('last','2026-10-10')+datedRow('today','2 hours ago')+'</table>', {maxAgeDays: 3});
+  await press(p, 'test');
+  await p.clock.runFor(2500);
+  assert.match(await p.evaluate(() => tabs[0].url), /room\/today/);
+});
+test('Hidden controls and disabled links with cached URLs cannot start uploads', async t => {
+  const p = await setup(t, '<div hidden>'+row.replace('/demo?', '/hidden?')+'</div>'+row);
+  await press(p, 'start');
+  await p.evaluate(() => document.querySelector('body > a').setAttribute('aria-disabled','true'));
+  await p.clock.runFor(25000);
+  assert.equal(await opened(p), 0);
+});
+test('A hidden range input does not take precedence over the active date field', async t => {
+  const p = await setup(t, '<input hidden value="2025-01-01 - 2025-01-02"><input value="2026-11-18 - 2026-11-18">'+row, {autoRange:true,daysBack:1});
+  await press(p, 'test');
+  await p.clock.runFor(16000);
+  assert.equal(await opened(p), 1);
+});
+test('Losing the cross-tab lock while resolving a URL prevents opening a duplicate', async t => {
+  const p = await setup(t, '<table><tr><td><a href="/app/match-details/m">Match</a></td><td class="__faceit-to-leetify"><button>Upload Demo</button></td></tr></table>');
+  await p.evaluate(() => { window.fetch = () => new Promise(resolve => { window.done = () => resolve({ok:true,json:async ()=>'room-id'}); }); });
+  await press(p, 'test');
+  await p.clock.runFor(2500);
+  await p.evaluate(() => { store.lock = {id:'another',t:Date.now()}; done(); });
+  await p.clock.runFor(2500);
+  assert.equal(await opened(p), 0);
+  assert.equal(await p.evaluate(() => store.lock.id), 'another');
+});
+test('A page change during a lookup defers opening until back on Matches', async t => {
+  const html='<table><tr><td><a href="/app/match-details/m">Match</a></td><td class="__faceit-to-leetify"><button>Upload Demo</button></td></tr></table>';
+  const p = await setup(t, html, {minDelay:1,maxDelay:1});
+  await p.evaluate(() => { window.fetch = () => new Promise(resolve => { window.done = () => resolve({ok:true,json:async ()=>'room-id'}); }); });
+  await press(p, 'test');
+  await p.clock.runFor(2500);
+  await p.evaluate(() => { history.pushState({},'', '/app/dashboard'); done(); });
+  await p.clock.runFor(3000);
+  assert.equal(await opened(p), 0);
+  await p.evaluate(() => history.pushState({},'', '/app/matches'));
+  await p.clock.runFor(3000);
+  assert.equal(await opened(p), 1);
+});
+test('An open tab marked too old by its helper is not reported as a successful test', async t => {
+  const p = await setup(t, '<table><tr><td><a href="/app/match-details/m">Match</a></td><td>'+row+'</td></tr></table>');
+  await press(p,'test');
+  await p.clock.runFor(2500);
+  await p.evaluate(() => { listeners.signal('signal',null,{leetifyId:'m',old:true,t:Date.now()},true); tabs[0].close(); });
+  assert.equal(await p.evaluate(() => store.hist['L:m'].s),'old');
+  assert.doesNotMatch(await p.locator('#ldu-log').innerText(),/Test erfolgreich/);
+});
+test('API match without a score does not become a fabricated draw', async t => {
+  const steam='76561198000000000';
+  const p=await setup(t,'',{}, {ai:{steam}});
+  await p.evaluate(steam => { window.GM_xmlhttpRequest = req => req.onload({status:200,responseText:JSON.stringify(
+    req.url.includes('/matches?') ? [{map_name:'de_nuke',stats:[{steam64_id:steam,total_kills:10}]}] : {})}); },steam);
+  await press(p,'ai-api');
+  const output=await p.locator('#ldu-ai-modal textarea').inputValue();
+  assert.doesNotMatch(output,/NaN|0W\/0L\/1D/);
+});
+test('Stored invalid concurrency recovers to a usable default', async t => {
+  const p=await setup(t,row,{concurrency:0});
+  await press(p,'test');
+  await p.clock.runFor(3000);
+  assert.equal(await opened(p),1);
+});
+
+test('A kept timeout tab is not opened again while the original tab stays open', async t => {
+  const p = await setup(t, row, {keepFailedTabs:true, timeoutSec:30, maxFails:5, retryFailed:true});
+  await press(p,'start');
+  await p.clock.runFor(155000);
+  assert.equal(await opened(p),1);
+  assert.equal(await p.evaluate(() => tabs[0].closed),false);
+});
+test('An older helper signal cannot close the current upload attempt', async t => {
+  const p=await setup(t,'<table><tr><td><a href="/app/match-details/m">Match</a></td><td>'+row+'</td></tr></table>');
+  await press(p,'test');
+  await p.clock.runFor(2500);
+  await p.evaluate(() => listeners.signal('signal',null,{leetifyId:'m',old:true,t:Date.now()-60000},true));
+  await p.clock.runFor(5000);
+  assert.equal(await p.evaluate(() => tabs[0].closed),false);
+});
+test('Worker timer starts and completes a one-demo run', async t => {
+  const p=await setup(t,row,{}, {}, {worker:true});
+  await press(p,'test');
+  await p.waitForFunction(() => tabs.length === 1,null,{polling:'raf',timeout:5000});
+  await p.evaluate(() => tabs[0].close());
+  assert.equal(await p.locator('#ldu-start').isEnabled(),true);
+});
+test('Max per run holds across multiple identical links and queued matches', async t => {
+  const p=await setup(t,row+row+row.replace('/demo?', '/second?')+row.replace('/demo?', '/third?'),
+    {concurrency:1,maxPerRun:2,minDelay:1,maxDelay:1});
+  await press(p,'start');
+  await p.clock.runFor(8000);
+  assert.equal(await opened(p),1);
+  await p.evaluate(() => tabs[0].close());
+  await p.clock.runFor(4000);
+  assert.equal(await opened(p),2);
+  await p.evaluate(() => tabs[1].close());
+  await p.clock.runFor(6000);
+  assert.equal(await opened(p),2);
+  assert.match(await p.locator('#ldu-log').innerText(), /Limit von 2/);
+});
+test('Stored history prevents reopening a recently completed match', async t => {
+  const html='<table><tr><td><a href="/app/match-details/m">Match</a></td><td>'+row+'</td></tr></table>';
+  const p=await setup(t,html);
+  await p.evaluate(() => {store.hist={'L:m':{s:'ok',okN:1,t:Date.now()}};});
+  await press(p,'start');
+  await p.clock.runFor(4000);
+  assert.equal(await opened(p),0);
+});
+test('Blocked tab opening records a single test failure', async t => {
+  const p=await setup(t,row);
+  await p.evaluate(() => { window.GM_openInTab=()=>null; });
+  await press(p,'test');
+  await p.clock.runFor(10000);
+  assert.equal(await opened(p),0);
+  assert.equal(await p.evaluate(() => Object.values(store.hist)[0].failN),1);
+  assert.match(await p.locator('#ldu-log').innerText(), /Tab konnte nicht geöffnet/);
+});
+test('SPA route changes hide then restore exactly one panel', async t => {
+  const p=await setup(t,row);
+  await p.evaluate(() => history.pushState({},'', '/app/dashboard'));
+  await p.clock.runFor(2500);
+  assert.equal(await p.locator('#ldu-panel').isVisible(),false);
+  await p.evaluate(() => {document.querySelector('#ldu-panel').remove(); history.pushState({},'', '/app/matches');});
+  await p.clock.runFor(2500);
+  assert.equal(await p.locator('#ldu-panel').count(),1);
+  await press(p,'scan');
+  assert.match(await p.locator('#ldu-log').innerText(), /Scan: 1/);
+});
+test('Visible count excludes controls hidden by CSS', async t => {
+  const p=await setup(t,'<div style="visibility:hidden">'+row+'</div>'+row.replace('/demo?', '/visible?'));
+  await press(p,'scan');
+  assert.match(await p.locator('#ldu-log').innerText(),/Scan: 1/);
+});
+
+for (const owned of [true, false]) test('Helper redirect requires tracked match, tracked=' + owned, async t => {
+  const now = new Date('2026-11-18T12:01:00').getTime();
+  const storage = {activeUntil:now + 60000, hist:owned ? {'L:m':{s:'running',t:now}} : {}};
+  const p=await setup(t,'',{},storage,{entryUrl:'https://leetify.com/app/match-details/m?faceit-to-leetify=done'});
+  assert.equal(await p.evaluate(() => store.signal?.leetifyId),owned ? 'm' : undefined);
+});
+test('A kept timeout tab is excluded on manual restart too', async t => {
+  const p=await setup(t,row,{keepFailedTabs:true,timeoutSec:30,maxFails:1});
+  await press(p,'test');
+  await p.clock.runFor(35000);
+  await press(p,'start');
+  await p.clock.runFor(6000);
+  assert.equal(await opened(p),1);
+});
+test('Calendar fallback never guesses dates or opens matches outside the requested interval', async t => {
+  const p=await setup(t,'<table>'+datedRow('before','2026-11-11')+datedRow('tomorrow','2026-11-19')+datedRow('missing','?')+'</table>',{autoRange:true,daysBack:7});
+  await press(p,'start');
+  await p.clock.runFor(26000);
+  assert.equal(await opened(p),0);
+  assert.match(await p.locator('#ldu-log').innerText(), /unvollständig/);
+  assert.doesNotMatch(await p.locator('#ldu-log').innerText(), /komplett durchsucht/);
+});
+test('A helper-confirmed close is identified in the exported report', async t => {
+  const p=await setup(t,'<table><tr><td><a href="/app/match-details/m">Match</a></td><td>'+row+'</td></tr></table>');
+  await press(p,'test');
+  await p.clock.runFor(2500);
+  await p.evaluate(() => {listeners.signal('signal',null,{leetifyId:'m',t:Date.now()},true); tabs[0].close();
+    const create=URL.createObjectURL.bind(URL);
+    URL.createObjectURL=blob=>{window.report=blob.text();return create(blob);};
+  });
+  await press(p,'report');
+  assert.match(await p.evaluate(()=>window.report), /davon 1 mit Rückmeldung/);
+});
+test('A visibly loading match list is not treated as an empty completed window', async t => {
+  const p=await setup(t,'<input value="2026-11-18 - 2026-11-18"><app-matches-list aria-busy="true"></app-matches-list>',
+    {autoRange:true,daysBack:1});
+  await press(p,'test');
+  await p.clock.runFor(11000);
+  await p.evaluate(row => {
+    const list=document.querySelector('app-matches-list');
+    list.setAttribute('aria-busy','false');
+    list.innerHTML=row;
+  },row);
+  await p.clock.runFor(10000);
+  assert.equal(await opened(p),1);
+});
+test('Export redacts the Steam ID from older stored API error messages', async t => {
+  const id='76561198000000000';
+  const p=await setup(t,'',{}, {runlog:[{t:1,y:'log',m:'keine mit deiner Steam64-ID ('+id+'). ID prüfen.'}]});
+  await p.evaluate(() => { const create=URL.createObjectURL.bind(URL); URL.createObjectURL=blob=>{
+    window.report=blob.text();return create(blob);
+  };});
+  await press(p,'report');
+  assert.doesNotMatch(await p.evaluate(()=>window.report),/76561198000000000/);
 });

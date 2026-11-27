@@ -42,6 +42,13 @@ API-Key, Steam64-ID und Profil liegen **nur lokal im Speicher von Tampermonkey**
 
 ## Changelog
 
+### 3.5.3
+- Bei einem Kalender- oder Ladefehler bearbeitet der Autopilot die sichtbaren Demos mit erkennbarem Datum innerhalb der eingestellten Tage. Der Bericht kennzeichnet die unterbrochene Suche. Vom Kalender ausgelassene Tage stehen im Abschlusslog.
+- Versteckte und deaktivierte Bedienelemente werden ignoriert. Relative Altersangaben wie `2 weeks ago` werden im Datumsfilter berücksichtigt.
+- Ein Wechsel der Seite oder der Tab-Sperre während der Linkermittlung verhindert einen verspäteten Start. Ein nach Timeout absichtlich offener Tab wird im selben Leetify-Tab bei einem erneuten Versuch berücksichtigt.
+- Der Bericht unterscheidet geschlossene Tabs und Rückmeldungen der Upload-Extension. API-Matches ohne Ergebnis zählen nicht als Unentschieden.
+- Der Chromium-Testlauf ist für Pushes und Pull Requests eingerichtet.
+
 ### 3.5.2
 - Wenn Leetify einen bis heute gewählten Zeitraum beim Anwenden auf gestern kürzt, durchsucht der Autopilot den bestätigten Zeitraum. Das Log zeigt das tatsächlich erfasste Enddatum.
 - Bei einem Kalender mit zwei verknüpften Monaten blättert der Autopilot über den äußeren Pfeil in die gewünschte Richtung.

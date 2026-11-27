@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Leetify Bulk Demo Uploader
 // @namespace    denopeak.leetify.bulkupload
-// @version      3.5.2
+// @version      3.5.3
 // @author       ReeapeX
 // @homepageURL  https://github.com/ReeapeX/leetify-bulk-uploader
 // @supportURL   https://github.com/ReeapeX/leetify-bulk-uploader/issues
@@ -27,7 +27,7 @@
   'use strict';
 
   // Version kommt aus dem Header (@version) – nur noch an EINER Stelle pflegen
-  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.2'; } })();
+  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.3'; } })();
   // Muss ganz am Anfang passieren: die CSNADES-Extension entfernt ihre URL-Parameter kurz nach dem Laden
   const BOOT_URL = location.href;
   const BOOT_HISTLEN = history.length;
@@ -45,6 +45,7 @@
     const m = u.pathname.match(/^\/app\/match-details\/([^/?#]+)/);
     if (!m || u.searchParams.get('faceit-to-leetify') !== 'done') return;
     if (now() > (GM_getValue('activeUntil', 0) || 0)) return; // gerade kein Lauf aktiv → normaler Tab des Users
+    if (GM_getValue('hist', {})?.[`L:${m[1]}`]?.s !== 'running') return;
     if (BOOT_HISTLEN > 2) return; // Tab hat Vorgeschichte → hat der User selbst geöffnet
     GM_setValue('signal', {
       leetifyId: m[1],
@@ -111,12 +112,19 @@
   delete DEFAULTS.label;
   let cfg = (() => {
     const saved = GM_getValue('cfg', {}) || {};
+    if (typeof saved !== 'object') return { ...DEFAULTS, v3: true };
     if (!saved.v3) { // alte Version: nur Filter übernehmen, Rest neu
       const keep = {};
       ['activeTab', 'keepFailedTabs', 'maxAgeDays', 'faceitOnly'].forEach((k) => { if (k in saved) keep[k] = saved[k]; });
       return { ...DEFAULTS, ...keep, v3: true };
     }
-    return { ...DEFAULTS, ...saved };
+    const merged = { ...DEFAULTS, ...saved };
+    for (const [key, , min, max] of [...SPEED_FIELDS, ...AUTO_FIELDS, ...FILTER_FIELDS]) {
+      const value = Number(merged[key]);
+      if (!Number.isInteger(value) || value < min || value > max) merged[key] = DEFAULTS[key];
+    }
+    merged.maxDelay = Math.max(merged.minDelay, merged.maxDelay);
+    return merged;
   })();
   const saveCfg = () => GM_setValue('cfg', { ...cfg, v3: true });
   function applyMode(key) {
@@ -168,6 +176,7 @@
   // ═════════════ Laufzeit-Zustand ═════════════
   const queue = []; // { key, leetifyId, status, tries, started, via, url }
   const liveEls = new Map(); // key -> { el, kind } (nur aktuell sichtbare Zeilen)
+  const keptTabs = new Map(); // Nach Timeout absichtlich offene Tabs bis zum Schließen merken.
   const skipInfo = new Map(); // key -> Grund
   const logLines = [];
   const state = {
@@ -247,10 +256,13 @@
   const onMatchesPage = () => /^\/app\/matches/.test(location.pathname);
 
   const listRoot = () => document.querySelector('app-matches-list, app-matches-list-v2') || document.body;
+  function availableControl(el) {
+    return !!el && !el.closest('#ldu-panel, [hidden], [inert], :disabled, [aria-disabled="true"]') && isVisible(el);
+  }
   function findUploadElements() {
     const out = [];
     // CSNADES-Button zuerst, damit er bei gleicher Zeile Vorrang hat
-    document.querySelectorAll('.__faceit-to-leetify button:not([disabled])').forEach((b) => { if (!b.closest(':disabled, [aria-disabled="true"]')) out.push({ el: b, kind: 'csnades' }); });
+    document.querySelectorAll('.__faceit-to-leetify button:not([disabled])').forEach((b) => { if (availableControl(b)) out.push({ el: b, kind: 'csnades' }); });
     if (!document.body) return out;
     const walker = document.createTreeWalker(listRoot(), NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => (n.nodeValue && n.nodeValue.length < 40 && UPLOAD_RE.test(n.nodeValue)
@@ -259,7 +271,7 @@
     let n;
     while ((n = walker.nextNode())) {
       const el = n.parentElement;
-      if (el && !el.closest('#ldu-panel, :disabled, [aria-disabled="true"]')) out.push({ el, kind: 'native' });
+      if (availableControl(el)) out.push({ el, kind: 'native' });
     }
     return out;
   }
@@ -301,8 +313,20 @@
   function rowAgeDays(el) {
     const txt = rowText(el);
     const d = txt.match(/(?<!\d)(20\d{2})-(\d{2})-(\d{2})(?!\d)/);
-    if (d) return (now() - new Date(+d[1], +d[2] - 1, +d[3]).getTime()) / 864e5;
-    if (/\bago\b/i.test(txt)) return 0;
+    const dayDistance = (date) => Math.round((today0() - new Date(date.getFullYear(), date.getMonth(), date.getDate())) / 864e5);
+    if (d) return dayDistance(new Date(+d[1], +d[2] - 1, +d[3]));
+    if (/\byesterday\b/i.test(txt)) return 1;
+    if (/\btoday\b|\bjust now\b/i.test(txt)) return 0;
+    const relative = txt.match(/\b(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago\b/i);
+    if (relative) {
+      const count = Number(relative[1]) || (/^an?$/i.test(relative[1]) ? 1 : 0);
+      const unit = relative[2].toLowerCase();
+      const date = new Date(now());
+      if (unit === 'month') date.setMonth(date.getMonth() - count);
+      else if (unit === 'year') date.setFullYear(date.getFullYear() - count);
+      else date.setTime(date.getTime() - count * { second: 1000, minute: 60000, hour: 3600000, day: 86400000, week: 604800000 }[unit]);
+      return dayDistance(date);
+    }
     return null;
   }
 
@@ -318,6 +342,10 @@
   }
 
   function skipReason(key, el) {
+    if (keptTabs.has(key)) {
+      if (!keptTabs.get(key).closed) return 'running';
+      keptTabs.delete(key);
+    }
     const h = hist[key];
     if (h) {
       if (h.s === 'running' && now() - h.t < (cfg.timeoutSec + 90) * 1000) return 'running';
@@ -327,6 +355,10 @@
       if ((h.s === 'timeout' || h.s === 'error') && !cfg.retryFailed) return 'failed';
     }
     if (cfg.faceitOnly && sourceOf(el) === 'other') return 'notFaceit';
+    if (state.running && state.partialReason) {
+      const age = rowAgeDays(el);
+      if (age === null || age < 0 || age >= cfg.daysBack) return 'outsideRange';
+    }
     if (cfg.maxAgeDays > 0) {
       const age = rowAgeDays(el);
       if (age !== null && age > cfg.maxAgeDays) return 'tooOld';
@@ -342,9 +374,14 @@
     return a && /^https?:/.test(a.href) && !/\/match-details\//.test(a.href) ? a.href : null;
   }
   // bereit = sichtbar ODER Link schon bekannt
-  const isReady = (q) => liveEls.has(q.key) || !!q.pre;
+  const isReady = (q) => (!keptTabs.has(q.key) || keptTabs.get(q.key).closed)
+    && (liveEls.has(q.key) || (!!q.pre && !state.partialReason));
 
   function scan() {
+    for (const item of queue) {
+      const old = liveEls.get(item.key)?.el;
+      if (old?.isConnected && !availableControl(old)) item.pre = null;
+    }
     liveEls.clear();
     skipInfo.clear();
     const items = findUploadElements();
@@ -464,7 +501,7 @@
   const layoutAvailable = () => !!(document.body && document.body.getClientRects().length);
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
-    if (layoutAvailable()) return el.getClientRects().length > 0;
+    if (layoutAvailable()) return el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
     for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
       const cs = getComputedStyle(e);
       if (cs.display === 'none' || cs.visibility === 'hidden') return false;
@@ -475,10 +512,10 @@
 
   const RANGE_RE = /^\s*(\d{4}-\d{2}-\d{2})\s*[-–]\s*(\d{4}-\d{2}-\d{2})\s*$/;
   function findRangeField() {
-    const inputs = [...document.querySelectorAll('input')].filter((i) => RANGE_RE.test(i.value || '') && outsidePanel(i));
+    const inputs = [...document.querySelectorAll('input')].filter((i) => RANGE_RE.test(i.value || '') && outsidePanel(i) && isVisible(i));
     if (inputs.length) return inputs[0]; // erstes Feld = "Current period"
     return [...document.querySelectorAll('div, span, button')]
-      .find((e) => outsidePanel(e) && e.children.length === 0 && RANGE_RE.test(e.textContent || '')) || null;
+      .find((e) => outsidePanel(e) && isVisible(e) && e.children.length === 0 && RANGE_RE.test(e.textContent || '')) || null;
   }
   const fieldText = (f) => (!f ? '' : (f.tagName === 'INPUT' ? f.value : textOf(f)));
   const normRange = (s) => { const m = String(s).match(RANGE_RE); return m ? `${m[1]} - ${m[2]}` : String(s).trim(); };
@@ -531,7 +568,7 @@
     return c && textOf(c) === String(day) ? c : null;
   }
   function isDisabledCell(c) {
-    if (/\bdisabled\b/i.test(c.className || '')) return true;
+    if (c.closest('[aria-disabled="true"], :disabled') || c.querySelector(':disabled, [aria-disabled="true"]') || /\bdisabled\b/i.test(c.className || '')) return true;
     try {
       const deco = (e) => (e ? getComputedStyle(e).textDecorationLine || getComputedStyle(e).textDecoration || '' : '');
       return /line-through/.test(deco(c)) || /line-through/.test(deco(c.firstElementChild));
@@ -712,7 +749,11 @@
       if (sig !== lastSig) { lastSig = sig; stableSince = mono(); }
       if (`${dates.join(',')}|${uploads}` !== sigBefore) seenChange = true;
       // Erst wenn sich die Liste nachweislich geändert hat (oder 8 s gleich blieb – dann ist es wirklich dieselbe)
-      const changedOrSame = seenChange || mono() - t0 > 8000;
+      const root = listRoot();
+      const busySelector = '[aria-busy="true"], [role="progressbar"]';
+      const loading = root.matches('[aria-busy="true"]') || [...root.querySelectorAll(busySelector)].some(isVisible);
+      if (loading) stableSince = mono();
+      const changedOrSame = !loading && (seenChange || mono() - t0 > 8000);
       const stable = mono() - stableSince;
       last = { dates: dates.length, inRange, uploads, changed: seenChange, waitedMs: Math.round(mono() - t0) };
       if (changedOrSame && dates.length && inRange / dates.length >= 0.8 && stable > 1500) return { ok: true, ...last };
@@ -756,14 +797,16 @@
         const sigBefore = listSig();
         const res = await setRange(w.start, w.end, { force: !!opts.reload && guard === 0, allowYesterday: true });
         if (!state.running || gen !== state.gen) return;
+        for (let d = addDays(res.end, 1); d <= w.end; d = addDays(d, 1)) state.missedDates.add(ymd(d));
+        for (let d = res.start; d <= res.end; d = addDays(d, 1)) state.missedDates.delete(ymd(d));
         w.start = res.start; // evtl. gekürzt (gesperrter Tag)
         w.end = res.end;
         const rd = await waitListReady(w, res.how === 'unverändert' ? null : sigBefore);
         if (!state.running || gen !== state.gen) return;
         lastReadyUploads = rd.uploads || 0;
         if (!rd.ok) {
-          log('   ⚠ Liste hat den Zeitraum nach 20 s nicht sauber geladen – mache trotzdem weiter');
           ev('list_not_ready', '', { start: ymd(w.start), end: ymd(w.end), ...rd });
+          throw new Error('Match-Liste zeigt den gewählten Zeitraum nach 20 s noch nicht');
         }
         const span = Math.round((w.end - w.start) / 864e5) + 1;
         if (isTruncated() && span > 1) {
@@ -775,6 +818,8 @@
         }
         break;
       }
+      // Keine vorgemerkten Links aus der vorherigen Ansicht in ein neues Fenster übernehmen.
+      if (!opts.reload) for (const item of queue) if (item.status === 'queued') item.pre = null;
       let r = scan();
       for (let k = 0; k < 3 && r.found === 0 && lastReadyUploads > 0; k++) {
         log('   Liste wird gerade umgebaut (eben noch Zeilen da) – warte kurz und scanne erneut');
@@ -796,7 +841,9 @@
       closePicker();
       state.rangeTouched = false; // Kalender macht Probleme → nicht nochmal anfassen
       ev('autopilot_error', e.message, w ? { start: ymd(w.start), end: ymd(w.end) } : undefined);
-      endRun(`Autopilot gestoppt: ${e.message}. Stell den Zeitraum per Hand ein (z.B. "Last 30 Days") und nimm Modus "Nur aktuelle Ansicht" – oder schick mir "Diagnose".`, true);
+      state.partialReason = e.message;
+      scan();
+      log(`Zeitraumsuche unvollständig: ${e.message}. Bearbeite sichtbare, datierte Demos der letzten ${cfg.daysBack} Tage.`);
     }).finally(() => { if (gen === state.gen) { state.busy = false; state.switching = false; progress(); } });
   }
 
@@ -861,7 +908,8 @@
       return failItem(item, e.message);
     }
     if (gen !== state.gen) return false;
-    if (!state.running || state.paused) { // während der Link-Ermittlung gestoppt/pausiert/zurückgesetzt
+    if (!stillOwnsRun()) return false;
+    if (!state.running || state.paused || !onMatchesPage()) { // während der Link-Ermittlung gestoppt/pausiert/zurückgesetzt
       item.status = 'queued';
       item.tries--;
       updateBadge(item.key);
@@ -872,7 +920,7 @@
     if (!tab) return failItem(item, 'Tab konnte nicht geöffnet werden');
 
     Object.assign(item, { status: 'running', started: now(), via: res.via, url: res.url });
-    const entry = { item, tab, old: false };
+    const entry = { item, tab, old: false, signaled: false };
     state.active.set(item.key, entry);
     state.passOpened++;
     state.openedTotal++;
@@ -892,7 +940,7 @@
     if (state.active.get(item.key) !== entry) return;
     state.active.delete(item.key);
     const dur = now() - item.started;
-    ev('finish', '', { key: item.key, outcome: outcome === 'closed' ? (entry.old ? 'old' : 'ok') : 'timeout', dur, via: item.via });
+    ev('finish', '', { key: item.key, outcome: outcome === 'closed' ? (entry.old ? 'old' : 'ok') : 'timeout', helperSignal: entry.signaled, dur, via: item.via });
     progress();
     if (outcome === 'closed') {
       state.consecFails = 0;
@@ -902,7 +950,7 @@
         log(`⌛ Hochgeladen, aber laut Extension zu alt für Leetify – ${short(item.key)}`);
       } else {
         item.status = 'ok';
-        histSet(item.key, { s: 'ok' }, 'okN');
+        histSet(item.key, { s: 'ok', helperSignal: entry.signaled }, 'okN');
         state.runOk++;
         log(`✔ Tab nach ${fmtS(dur)} zu – ${short(item.key)}`);
         if (dur < FAST_CLOSE_MS) log('   ↳ Sehr schnell zu. Zeigt die Zeile nach dem Neuladen noch "Upload Demo", hat es nicht geklappt.');
@@ -917,7 +965,8 @@
     }
     updateBadge(item.key);
     if (state.testMode && state.running && !state.active.size) {
-      endRun(outcome === 'closed' ? 'Test erfolgreich – jetzt kannst du "Start" drücken' : 'Test fehlgeschlagen – siehe Log', true);
+      const result = entry.old ? 'Test beendet: Demo laut Extension zu alt' : 'Test beendet: Upload-Tab geschlossen. Verarbeitung in Leetify prüfen.';
+      endRun(outcome === 'closed' ? result : 'Test fehlgeschlagen – siehe Log', true);
     }
   }
 
@@ -931,6 +980,13 @@
       notify(`Auto-Pause nach ${state.consecFails} Fehlern in Folge`);
       ev('autopause', '', { consecFails: state.consecFails });
     }
+  }
+
+  function stillOwnsRun() {
+    if (GM_getValue('lock', null)?.id === TAB_ID) return true;
+    state.rangeTouched = false;
+    endRun('Lauf beendet: Tab-Sperre verloren.', false);
+    return false;
   }
 
   function startRun(testMode) {
@@ -949,6 +1005,8 @@
     state.gen++;
     queue.length = 0; // Nur die aktuelle Auswahl gehört zum neuen Lauf.
     state.waitingForPage = true;
+    state.partialReason = '';
+    state.missedDates = new Set();
     progress();
     startPass(1);
     const f0 = findRangeField();
@@ -1027,6 +1085,7 @@
         return;
       }
     }
+    if (state.partialReason) { endRun(`Zeitraumsuche unvollständig: ${state.partialReason}. Sichtbare passende Demos abgearbeitet.`, true); return; }
     if (cfg.autoRange) {
       // Offene Zeilen dieses Zeitraums sind aus der Liste verschwunden (Leetify/Extension hat umgebaut) → neu laden statt überspringen
       const missing = queue.filter((q) => q.status === 'queued' && state.windowKeys.has(q.key) && !isReady(q));
@@ -1053,6 +1112,7 @@
         return;
       }
       const left = queue.filter((q) => q.status === 'queued' && !isReady(q)).length;
+      if (state.missedDates.size) { endRun(`Zeitraumsuche unvollständig. Vom Kalender ausgelassene Tage: ${[...state.missedDates].join(', ')}. ${left} vorgemerkte Demos nicht erreichbar.`, true); return; }
       endRun(left
         ? `Fertig, aber ${left} gefundene Demo(s) konnten nicht bearbeitet werden (Zeilen waren nicht mehr sichtbar) – nochmal "Start" drücken oder Bericht schicken.`
         : `Fertig: letzte ${cfg.daysBack} Tage komplett durchsucht. Seite in ~30 min neu laden, um zu prüfen, ob alles verarbeitet wurde.`, true);
@@ -1069,10 +1129,12 @@
       try { closed = !!entry.tab.closed; } catch (_) { /* ignore */ }
       if (closed) finishItem(entry, 'closed');
       else if (t - entry.item.started > cfg.timeoutSec * 1000) {
+        if (cfg.keepFailedTabs) keptTabs.set(entry.item.key, entry.tab);
         finishItem(entry, 'timeout');
         if (!cfg.keepFailedTabs) { try { entry.tab.close(); } catch (_) { /* ignore */ } }
       }
     }
+    if (state.running && !stillOwnsRun()) return;
     if (state.running && t - lastBeat > 2000) { GM_setValue('lock', { id: TAB_ID, t }); lastBeat = t; }
     if (state.running && t - state.lastHb > 60e3) { // Lebenszeichen fürs Protokoll – Lücken = Script lief nicht
       state.lastHb = t;
@@ -1163,11 +1225,10 @@
   GM_addValueChangeListener('signal', (_n, _o, sig, remote) => {
     if (!sig || !remote) return;
     const entry = [...state.active.values()].find((e) => e.item.leetifyId === sig.leetifyId);
-    if (sig.old) {
-      if (entry) entry.old = true;
-      else histSet(`L:${sig.leetifyId}`, { s: 'old' });
-    }
-    if (entry) setTimeout(() => { if (state.active.get(entry.item.key) === entry) { try { entry.tab.close(); } catch (_) { /* ignore */ } } }, 2500);
+    if (!entry || !Number.isFinite(sig.t) || sig.t < entry.item.started) return;
+    entry.signaled = true;
+    if (sig.old) entry.old = true;
+    setTimeout(() => { if (state.active.get(entry.item.key) === entry) { try { entry.tab.close(); } catch (_) { /* ignore */ } } }, 2500);
   });
 
   // ═════════════ Zeilen-Markierung (nur Attribute + CSS, kein Text im DOM) ═════════════
@@ -1175,7 +1236,7 @@
     queued: ['⏳', 'In der Queue'],
     opening: ['…', 'Wird geöffnet'],
     running: ['🔄', 'Läuft'],
-    ok: ['✅', 'Hochgeladen – Leetify braucht 2–15 min'],
+    ok: ['✅', 'Upload-Tab geschlossen. Verarbeitung in Leetify prüfen.'],
     old: ['⌛', 'Laut Extension zu alt für Leetify'],
     timeout: ['⚠️', 'Timeout'],
     error: ['✖', 'Fehler – siehe Log'],
@@ -1227,7 +1288,7 @@
     'ldu-keep': 'Hängt ein Upload-Tab, bleibt er nach dem Timeout offen, damit du nachsehen kannst, was los ist (z.B. Captcha).',
     'ldu-active': 'Öffnet die Upload-Tabs im Vordergrund statt im Hintergrund. Nur zum Nachsehen/Debuggen.',
     'ldu-auto': 'Autopilot: Das Script stellt selbst nacheinander die Zeiträume im Leetify-Kalender ein, damit alle offenen Demos gefunden werden (Leetify zeigt pro Ansicht nur 120 Matches). Während er läuft, bitte nicht selbst im Kalender klicken.',
-    'ldu-stats': 'Offen bereit = noch hochzuladen und Link bekannt · gesamt = alle gefundenen, noch nicht bearbeiteten · Läuft = Upload-Tabs gerade offen · ✅ hochgeladen · ⚠️ fehlgeschlagen · ⌛ zu alt für Leetify',
+    'ldu-stats': 'Offen bereit = noch hochzuladen und Link bekannt · gesamt = alle gefundenen, noch nicht bearbeiteten · Läuft = Upload-Tabs gerade offen · ✅ Upload-Tab geschlossen · ⚠️ fehlgeschlagen · ⌛ zu alt für Leetify',
     'ldu-log': 'Protokoll – das Neueste steht oben.',
   };
   [...SPEED_FIELDS, ...AUTO_FIELDS, ...FILTER_FIELDS].forEach(([k, , , , tip]) => { TIPS[`ldu-${k}`] = tip; });
@@ -1235,7 +1296,7 @@
   const TOUR = [
     ['👋 Willkommen', 'Dieses Script sucht auf Leetify alle Matches mit <b>"Upload Demo"</b> und lädt sie automatisch über deine Upload-Extension hoch – so, als würdest du jede einzeln mit Mittelklick öffnen.'],
     ['✅ Voraussetzungen', '• Deine Upload-Extension (die bei Mittelklick auf "Upload Demo" funktioniert) ist installiert.<br>• Du bist im selben Browser bei <b>Leetify und FACEIT eingeloggt</b>.'],
-    ['🧪 Erst testen', 'Drück einmal <b>"1 testen"</b>. Das Script sucht die erste offene Demo und lädt nur diese hoch. Im Log sollte dann "Test erfolgreich" stehen.'],
+    ['🧪 Erst testen', 'Drück einmal <b>"1 testen"</b>. Das Script sucht die erste offene Demo und lädt nur diese hoch. Im Log steht, wie der Test endete. Prüfe anschließend die Verarbeitung in Leetify.'],
     ['🤖 Dann alles automatisch', 'Modus <b>"Vollautomatisch"</b> lassen und <b>Start</b> drücken. Das Script stellt selbst die Zeiträume im Kalender ein, lädt alles hoch und prüft am Ende nochmal. <b>Diesen Tab offen lassen</b> – Fortschritt siehst du auch im Tab-Titel.'],
     ['🛟 Wenn was hakt', 'Bei mehreren Fehlern hintereinander pausiert das Script von selbst (meist Captcha oder ausgeloggt). Fahr mit der Maus über jeden Button für eine Erklärung.'],
     ['📋 Hinterher prüfen', 'Alles wird dauerhaft protokolliert. Mit <b>"📋 Bericht"</b> bekommst du eine Textdatei: pro Lauf wie viel geklappt hat, Timeouts, Hänger, Lücken und welche Matches mehrfach versucht wurden. Bei Problemen Bericht oder <b>"Diagnose"</b> schicken.'],
@@ -1479,6 +1540,7 @@
     if (state.paused) return '⏸ Pausiert';
     if (!onMatchesPage()) return '↩ Zurück zur Match-Liste wechseln';
     if (state.waitingForPage) return 'Warte auf Match-Liste…';
+    if (state.partialReason) return 'Zeitraumsuche unvollständig · bearbeite sichtbare Demos';
     if (state.switching) return '📅 Stelle Zeitraum ein…';
     if (t < state.sleepUntil) return `💤 Nächste Suche in ${fmtS(state.sleepUntil - t)}`;
     if (t < state.pauseUntil) return `☕ Pause noch ${fmtS(state.pauseUntil - t)}`;
@@ -1536,7 +1598,7 @@
     for (const e of L) {
       if (e.y === 'run_start') {
         cur = {
-          start: e.t, end: null, what: e.m, test: !!(e.d && e.d.test), open: 0, ok: 0, old: 0, timeout: 0, error: 0, durs: [],
+          start: e.t, end: null, what: e.m, test: !!(e.d && e.d.test), open: 0, ok: 0, signaled: 0, old: 0, timeout: 0, error: 0, durs: [],
           windows: 0, reloads: 0, stalls: 0, autopause: 0, notReady: 0, gaps: [], lastT: e.t, endMsg: '', rowShrink: 0, apErr: '',
         };
         runs.push(cur);
@@ -1549,7 +1611,7 @@
       switch (e.y) {
         case 'open': cur.open++; break;
         case 'finish':
-          if (d.outcome === 'ok') { cur.ok++; cur.durs.push(d.dur); } else if (d.outcome === 'old') cur.old++; else cur.timeout++;
+          if (d.outcome === 'ok') { cur.ok++; if (d.helperSignal) cur.signaled++; cur.durs.push(d.dur); } else if (d.outcome === 'old') cur.old++; else cur.timeout++;
           break;
         case 'fail': cur.error++; break;
         case 'window': if (d.reload) cur.reloads++; else cur.windows++; break;
@@ -1574,10 +1636,13 @@
     if (r.gaps.length) p.push(`${r.gaps.length}× Lücke ohne Lebenszeichen (${r.gaps.map(([a, b]) => `${fmtHM(a)}–${fmtHM(b)}`).join(', ')}) – Tab zu, PC im Standby o.ä.`);
     if (r.notReady) p.push(`${r.notReady}× Liste lud nicht sauber`);
     if (r.reloads) p.push(`${r.reloads}× Zeitraum neu geladen (Zeilen verschwanden)`);
+    if (!r.apErr && /unvollständig/i.test(r.endMsg)) p.push('Zeitraum unvollständig durchsucht');
     if (r.apErr) p.push(`Autopilot-Fehler: ${r.apErr}`);
     if (!r.end && !ongoing) p.push('Lauf hat kein Ende im Protokoll (Seite neu geladen/geschlossen während des Laufs?)');
     return p;
   }
+
+  const redactLegacyId = (text) => text.replace(/(Steam64-ID) \(\d{17}\)/g, '$1');
 
   function buildReport() {
     const L = readLog();
@@ -1593,7 +1658,7 @@
       const max = r.durs.length ? Math.round(Math.max(...r.durs) / 1000) : 0;
       const ongoing = i === 0 && !r.end && state.running;
       out.push(`#${i + 1}  ${fmtDT(r.start)} – ${ongoing ? 'läuft noch' : fmtHM(endT)} (${Math.round((endT - r.start) / 60e3)} min) · ${r.what}`);
-      out.push(`    Uploads: ${r.open} geöffnet → ✅ ${r.ok} · ⌛ zu alt ${r.old} · ⚠️ Timeout ${r.timeout} · ✖ Fehler ${r.error} · Dauer Ø ${avg}s / max ${max}s`);
+      out.push(`    Uploads: ${r.open} geöffnet → ${r.ok} Tabs geschlossen (davon ${r.signaled} mit Rückmeldung der Upload-Extension) · ⌛ zu alt ${r.old} · ⚠️ Timeout ${r.timeout} · ✖ Fehler ${r.error} · Dauer Ø ${avg}s / max ${max}s`);
       out.push(`    Zeiträume: ${r.windows} · neu geladen ${r.reloads} · Liste umgebaut nach Öffnen ${r.rowShrink}×`);
       if (r.endMsg) out.push(`    Ende: ${r.endMsg}`);
       const p = verdict(r, ongoing);
@@ -1614,16 +1679,16 @@
     if (rep2.length) {
       out.push('(Ein Match mit mehreren ✅, das trotzdem wieder auftaucht, wird von Leetify nicht verarbeitet. Nach 3× gibt das Script auf.)');
       rep2.slice(0, 50).forEach(([k, o]) => out.push(`  ${k}  Match vom ${o.date}  ${o.n}× geöffnet  Ergebnisse: ${o.results.join(', ') || '–'}  Verlauf: ${(h[k] || {}).s || '–'}`));
-    } else out.push('  keine – jede Demo wurde nur einmal hochgeladen ✅');
+    } else out.push('  keine mehrfach geöffneten Matches protokolliert');
 
     const hv = Object.values(h);
     const cnt = (f) => hv.filter(f).length;
     out.push(hr, 'VERLAUF (alle Matches, die das Script kennt)',
-      `  ✅ hochgeladen ${cnt((v) => v.s === 'ok')} · ⚠️ fehlgeschlagen ${cnt((v) => v.s === 'timeout' || v.s === 'error')} · ⌛ zu alt ${cnt((v) => v.s === 'old')} · ⛔ aufgegeben ${cnt((v) => (v.okN || 0) >= MAX_OK_ATTEMPTS)}`);
+      `  Upload-Tab geschlossen ${cnt((v) => v.s === 'ok')} · ⚠️ fehlgeschlagen ${cnt((v) => v.s === 'timeout' || v.s === 'error')} · ⌛ zu alt ${cnt((v) => v.s === 'old')} · ⛔ aufgegeben ${cnt((v) => (v.okN || 0) >= MAX_OK_ATTEMPTS)}`);
     out.push(hr, 'EINSTELLUNGEN', `  ${JSON.stringify(cfg)}`);
     out.push(hr, 'PROTOKOLL (älteste zuerst)');
     L.forEach((e) => out.push(`${fmtDT(e.t)}  [${e.y}] ${e.m}${e.d !== undefined ? `  ${JSON.stringify(e.d)}` : ''}`));
-    return { text: out.join('\n'), runs };
+    return { text: redactLegacyId(out.join('\n')), runs };
   }
 
   function downloadText(name, text) {
@@ -1713,7 +1778,8 @@
   };
   const isW = (r) => r.res === 'W';
   const isL = (r) => r.res === 'L';
-  const wrOf = (arr) => (arr.length ? (100 * arr.filter(isW).length) / arr.length : NaN);
+  const scoredCount = (arr) => arr.filter((r) => r.res !== '?').length;
+  const wrOf = (arr) => (100 * arr.filter(isW).length) / scoredCount(arr);
   const wlText = (arr) => `${arr.filter(isW).length}W/${arr.filter(isL).length}L${arr.some((r) => r.res === 'D') ? `/${arr.filter((r) => r.res === 'D').length}D` : ''} (${fnum(wrOf(arr), 0)}%)`;
   const col = (arr, id) => arr.map((r) => (r.m[id] === undefined ? NaN : r.m[id]));
   const spanOf = (arr) => { // arr = neueste zuerst
@@ -1888,11 +1954,12 @@
     const n = (x) => (x === null || x === undefined || x === '' ? NaN : Number(x));
     const per = (x, y) => (n(y) > 0 ? n(x) / n(y) : NaN);
     const rw = n(p.rounds_won), rl = n(p.rounds_lost), rounds = n(p.rounds_count);
+    const hasScore = Number.isFinite(rw) && Number.isFinite(rl);
     const ts = Date.parse(mt.finished_at);
     return {
       date: String(mt.finished_at || '').slice(0, 10) || '?', ts: Number.isFinite(ts) ? ts : NaN,
       map: String(mt.map_name || '?').replace(/^de_/, ''), src: mt.data_source || '?',
-      score: `${rw} : ${rl}`, res: rw > rl ? 'W' : rw < rl ? 'L' : 'D', rank: '',
+      score: hasScore ? `${rw} : ${rl}` : '–', res: !hasScore ? '?' : rw > rl ? 'W' : rw < rl ? 'L' : 'D', rank: '',
       m: {
         rating: n(p.leetify_rating), kd: n(p.kd_ratio), kills: n(p.total_kills), deaths: n(p.total_deaths), assists: n(p.total_assists),
         adr: rounds > 0 ? n(p.total_damage) / rounds : n(p.dpr),
@@ -1962,7 +2029,7 @@
     L.push(`A = neueste ${A.length} (${spanOf(A)}) · B = ${bName} (${spanOf(B)})${A.length < c.a || B.length < (c.kind === 'prev' ? c.b : c.b) ? ' · weniger Matches als gewünscht vorhanden' : ''}`);
     L.push('Metrik | A | B | Δ (A−B) | Wertung');
     const dW = wrOf(A) - wrOf(B);
-    const zW = zProp(A.filter(isW).length, A.length, REST.filter(isW).length, REST.length);
+    const zW = zProp(A.filter(isW).length, scoredCount(A), REST.filter(isW).length, scoredCount(REST));
     L.push(`Winrate | ${wlText(A)} | ${wlText(B)} | ${fnum(dW, 0, true)}pp | ${dirWord(dW, 1, 0)}, ${noiseWord(zW)}`);
     Object.keys(defs).forEach((id) => {
       const va = fin(col(A, id)), vb = fin(col(B, id));
@@ -2245,7 +2312,7 @@
         closestAnchor: anchor?.href || null, capturedWindowOpen: captured,
         rowHTML: (rowOf(first.el)?.outerHTML || '').slice(0, 3000),
       } : null,
-      lastLog: logLines.slice(0, 15),
+      lastLog: logLines.slice(0, 15).map(redactLegacyId),
       ua: navigator.userAgent,
     };
     const txt = JSON.stringify(info, null, 2);
