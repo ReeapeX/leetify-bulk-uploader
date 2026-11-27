@@ -42,6 +42,9 @@ API-Key, Steam64-ID und Profil liegen **nur lokal im Speicher von Tampermonkey**
 
 ## Changelog
 
+### 3.5.4
+- Die Titelleiste zeigt die installierte Script-Version neben „Leetify Bulk Upload“, auch bei eingeklapptem Panel.
+
 ### 3.5.3
 - Bei einem Kalender- oder Ladefehler bearbeitet der Autopilot die sichtbaren Demos mit erkennbarem Datum innerhalb der eingestellten Tage. Der Bericht kennzeichnet die unterbrochene Suche. Vom Kalender ausgelassene Tage stehen im Abschlusslog.
 - Versteckte und deaktivierte Bedienelemente werden ignoriert. Relative Altersangaben wie `2 weeks ago` werden im Datumsfilter berücksichtigt.
