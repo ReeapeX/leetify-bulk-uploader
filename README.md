@@ -42,6 +42,13 @@ API-Key, Steam64-ID und Profil liegen **nur lokal im Speicher von Tampermonkey**
 
 ## Changelog
 
+### 3.5.1
+- Start ist direkt erreichbar. Das Tutorial öffnet sich über `?`. Wenn Leetify die Liste oder das Datumsfeld noch lädt, wartet der Start bis zu 20 Sekunden.
+- Ein neuer Lauf scannt die aktuelle Auswahl. Deaktivierte Upload-Buttons werden übersprungen. Nach Stop laufen offene Tabs zu Ende. Verspätete Linkantworten und Kalenderklicks greifen nicht in den nächsten Lauf ein.
+- Die Listenanalyse erkennt auch Spielstände wie `13:8`. Der API-Export überspringt unbrauchbare Match-Einträge und meldet unbekannte Antwortformate. Wenn die Zwischenablage gesperrt ist, bleibt der Text zum manuellen Kopieren markiert.
+
+Die Browsertests laufen mit Node.js 22+ über `npm install`, `npx playwright-core install chromium --only-shell` und `npm test`. Sie bedienen das Panel in Chromium mit lokalen Leetify-Testseiten und simulierten Tampermonkey-Funktionen.
+
 ### 3.5.0
 - KI-Analyse neu: Diagnose statt Tipps, frei wählbare Vergleichsfenster, Rauschen-Check, 10er-Blöcke, Tilt-Check, API-Variante mit vielen Zusatzwerten, Profil-Feld.
 - Fix: Warten auf einer anderen Leetify-Seite zählte als „Hänger“ und löste nach ~12 min Auto-Pause aus.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Leetify Bulk Demo Uploader
 // @namespace    denopeak.leetify.bulkupload
-// @version      3.5.0
+// @version      3.5.1
 // @author       ReeapeX
 // @homepageURL  https://github.com/ReeapeX/leetify-bulk-uploader
 // @supportURL   https://github.com/ReeapeX/leetify-bulk-uploader/issues
@@ -27,7 +27,7 @@
   'use strict';
 
   // Version kommt aus dem Header (@version) – nur noch an EINER Stelle pflegen
-  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.0'; } })();
+  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.1'; } })();
   // Muss ganz am Anfang passieren: die CSNADES-Extension entfernt ihre URL-Parameter kurz nach dem Laden
   const BOOT_URL = location.href;
   const BOOT_HISTLEN = history.length;
@@ -250,7 +250,7 @@
   function findUploadElements() {
     const out = [];
     // CSNADES-Button zuerst, damit er bei gleicher Zeile Vorrang hat
-    document.querySelectorAll('.__faceit-to-leetify button:not([disabled])').forEach((b) => out.push({ el: b, kind: 'csnades' }));
+    document.querySelectorAll('.__faceit-to-leetify button:not([disabled])').forEach((b) => { if (!b.closest(':disabled, [aria-disabled="true"]')) out.push({ el: b, kind: 'csnades' }); });
     if (!document.body) return out;
     const walker = document.createTreeWalker(listRoot(), NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => (n.nodeValue && n.nodeValue.length < 40 && UPLOAD_RE.test(n.nodeValue)
@@ -259,7 +259,7 @@
     let n;
     while ((n = walker.nextNode())) {
       const el = n.parentElement;
-      if (el && !el.closest('#ldu-panel')) out.push({ el, kind: 'native' });
+      if (el && !el.closest('#ldu-panel, :disabled, [aria-disabled="true"]')) out.push({ el, kind: 'native' });
     }
     return out;
   }
@@ -553,10 +553,11 @@
     } catch (_) { /* ignore */ }
   }
 
-  async function navigateTo(pref, target) {
+  async function navigateTo(pref, target, gen) {
     let stuck = 0;
     let lastSig = '';
     for (let i = 0; i < 40; i++) {
+      checkCalendarRun(gen);
       const pk = findPicker();
       if (!pk) throw new Error('Kalender hat sich unerwartet geschlossen');
       const cals = findCalendars(pk.root);
@@ -579,22 +580,31 @@
 
   // "2026-11-07 - 2026-11-12" → [Date, Date] oder null
   function parseRange(t) {
-    const m = String(t || '').match(/(20\d{2})-(\d{2})-(\d{2})\s*-\s*(20\d{2})-(\d{2})-(\d{2})/);
-    return m ? [new Date(+m[1], +m[2] - 1, +m[3]), new Date(+m[4], +m[5] - 1, +m[6])] : null;
+    const m = String(t || '').match(RANGE_RE);
+    if (!m) return null;
+    return m.slice(1).map((iso) => {
+      const [year, month, day] = iso.split('-').map(Number);
+      return new Date(year, month - 1, day);
+    });
   }
 
   // Letzter wählbarer Tag ≤ end (Leetify sperrt z.B. den heutigen Tag)
-  async function clampEnd(end, depth = 0) {
-    const cal = await navigateTo(1, end);
+  async function clampEnd(end, gen, depth = 0) {
+    const cal = await navigateTo(1, end, gen);
     for (let d = end.getDate(); d >= 1; d--) {
       const c = dayCell(cal, d);
       if (c && !isDisabledCell(c)) return new Date(end.getFullYear(), end.getMonth(), d);
     }
     if (depth >= 1) throw new Error(`Im Kalender ist um ${ymd(end)} kein Tag wählbar`);
-    return clampEnd(new Date(end.getFullYear(), end.getMonth(), 0), depth + 1); // letzter Tag des Vormonats
+    return clampEnd(new Date(end.getFullYear(), end.getMonth(), 0), gen, depth + 1); // letzter Tag des Vormonats
   }
 
-  async function setRange(start, end, { force = false } = {}) {
+  function checkCalendarRun(gen) {
+    if (state.gen !== gen || !onMatchesPage()) throw new Error('Zeitraumwechsel abgebrochen');
+  }
+
+  async function setRange(start, end, { force = false, gen = state.gen } = {}) {
+    checkCalendarRun(gen);
     const want0 = `${ymd(start)} - ${ymd(end)}`;
     let field = findRangeField();
     if (!field) throw new Error('Datumsfeld ("Current period") nicht gefunden');
@@ -602,39 +612,42 @@
       if (!force) return { how: 'unverändert', start, end };
       // gleiche Auswahl lädt nichts neu → kurz einen anderen Tag wählen und zurück
       const tmp = start.getTime() === end.getTime() ? addDays(start, -1) : end;
-      await setRange(tmp, tmp);
+      await setRange(tmp, tmp, { gen });
       await sleep(300);
     }
     let lastErr = null;
     for (const mode of ['full', 'simple']) { // 2 Klick-Varianten, falls der Kalender auf eine nicht reagiert
       try {
+        checkCalendarRun(gen);
         field = findRangeField() || field;
         if (!findPicker()) {
           try { field.focus(); } catch (_) { /* ignore */ }
           clickEl(field, mode);
         }
         const pk = await waitFor(findPicker, 4000);
+        checkCalendarRun(gen);
         if (!pk) throw new Error('Kalender öffnet sich nicht');
         const custom = deepestWithText(pk.root, /^custom range$/i);
         if (custom) { clickEl(custom, mode); await sleep(200); }
         const origEnd = end;
-        end = await clampEnd(origEnd);
+        end = await clampEnd(origEnd, gen);
         if (start > end) start = end;
         const clamped = end.getTime() !== origEnd.getTime();
         if (end.getTime() !== origEnd.getTime() && mode === 'full') log(`   (${dm(origEnd)} ist im Kalender noch gesperrt → bis ${dm(end)})`);
         const want = `${ymd(start)} - ${ymd(end)}`;
-        const c1 = await navigateTo(0, start);
+        const c1 = await navigateTo(0, start, gen);
         const d1 = dayCell(c1, start.getDate());
         if (!d1) throw new Error(`Tag ${ymd(start)} im Kalender nicht gefunden`);
         if (isDisabledCell(d1)) throw new Error(`Tag ${ymd(start)} ist im Kalender gesperrt`);
         clickEl(d1, mode);
         await sleep(200);
-        const c2 = await navigateTo(1, end);
+        const c2 = await navigateTo(1, end, gen);
         const d2 = dayCell(c2, end.getDate());
         if (!d2) throw new Error(`Tag ${ymd(end)} im Kalender nicht gefunden`);
         if (isDisabledCell(d2)) throw new Error(`Tag ${ymd(end)} ist im Kalender gesperrt`);
         clickEl(d2, mode);
         await sleep(200);
+        checkCalendarRun(gen);
         const pk2 = findPicker();
         if (pk2 && pk2.apply) clickEl(pk2.apply, mode);
         // Leetify zeigt bei gekürztem Ende (heute gesperrt) das Ende teils 1–3 Tage früher an.
@@ -648,6 +661,7 @@
           return lag >= 0 && lag <= slack ? t : null;
         };
         const ok = await waitFor(() => !!check(), 4000);
+        checkCalendarRun(gen);
         if (ok) {
           const t = check();
           const realEnd = t[1];
@@ -656,7 +670,7 @@
           return { how: 'ok', start, end: realEnd };
         }
         lastErr = new Error(`Datumsfeld zeigt "${fieldText(findRangeField() || field)}" statt "${want}"`);
-      } catch (e) { lastErr = e; }
+      } catch (e) { checkCalendarRun(gen); lastErr = e; }
       closePicker();
       await sleep(400);
     }
@@ -840,10 +854,12 @@
     const matchDate = el0 ? rowDateStr(el0) : '?';
     let res;
     try { res = await resolveUrl(item); } catch (e) {
-      if (e.code === 'HIDDEN') { item.status = 'queued'; item.tries--; updateBadge(item.key); return false; }
+      if (gen !== state.gen) return false;
+      if (state.paused || e.code === 'HIDDEN') { item.status = 'queued'; item.tries--; updateBadge(item.key); return false; }
       return failItem(item, e.message);
     }
-    if (!state.running || state.paused || gen !== state.gen) { // während der Link-Ermittlung gestoppt/pausiert/zurückgesetzt
+    if (gen !== state.gen) return false;
+    if (!state.running || state.paused) { // während der Link-Ermittlung gestoppt/pausiert/zurückgesetzt
       item.status = 'queued';
       item.tries--;
       updateBadge(item.key);
@@ -871,7 +887,7 @@
 
   function finishItem(entry, outcome) {
     const { item } = entry;
-    if (!state.active.has(item.key)) return;
+    if (state.active.get(item.key) !== entry) return;
     state.active.delete(item.key);
     const dur = now() - item.started;
     ev('finish', '', { key: item.key, outcome: outcome === 'closed' ? (entry.old ? 'old' : 'ok') : 'timeout', dur, via: item.via });
@@ -916,6 +932,7 @@
   }
 
   function startRun(testMode) {
+    if (state.running || state.active.size) return;
     const lock = GM_getValue('lock', null);
     if (lock && lock.id !== TAB_ID && now() - lock.t < 6000) {
       log('✋ Läuft bereits in einem anderen Leetify-Tab – dort stoppen oder den Tab schließen.');
@@ -928,6 +945,8 @@
       stalls: 0, runStart: now(), openedTotal: 0, reloadsTotal: 0, lastHb: 0, firstRowCheckDone: false,
     });
     state.gen++;
+    queue.length = 0; // Nur die aktuelle Auswahl gehört zum neuen Lauf.
+    state.waitingForPage = true;
     progress();
     startPass(1);
     const f0 = findRangeField();
@@ -944,6 +963,7 @@
 
   function endRun(msg, natural) {
     const wasRunning = state.running;
+    if (state.switching && findPicker()) closePicker();
     state.running = false;
     state.gen++;
     state.busy = false;
@@ -974,11 +994,12 @@
     state.rangeTouched = false;
     if (!m) return;
     const toDate = (s) => { const [a, b, c] = s.split('-').map(Number); return new Date(a, b - 1, c); };
+    const gen = state.gen;
     setTimeout(() => {
-      if (state.running) return;
+      if (state.running || gen !== state.gen || !onMatchesPage()) return;
       setRange(toDate(m[1]), toDate(m[2]))
         .then(() => log('↩ Ursprünglichen Zeitraum wiederhergestellt'))
-        .catch(() => { closePicker(); });
+        .catch(() => { if (gen === state.gen && onMatchesPage()) closePicker(); });
     }, 300);
   }
 
@@ -1085,6 +1106,13 @@
     }
 
     hist = GM_getValue('hist', {}) || {}; // frisch lesen, falls ein Change-Event verpasst wurde
+    if (state.waitingForPage) {
+      const field = findRangeField();
+      const ready = cfg.autoRange ? !!field : findUploadElements().length > 0;
+      if (!ready && t - state.runStart < 20000) return;
+      state.waitingForPage = false;
+      if (field) state.origRange = normRange(fieldText(field));
+    }
     // Autopilot: erst den ersten Zeitraum einstellen, bevor irgendwas hochgeladen wird
     if (cfg.autoRange && state.winIdx < 0) { advanceWindow(); return; }
     scan();
@@ -1105,7 +1133,7 @@
       state.nextAt = Math.max(state.nextAt, now() + rand(cfg.minDelay, cfg.maxDelay) * 1000);
     }).catch((e) => {
       console.error('[LDU]', e);
-      if (item.status === 'opening') failItem(item, `Interner Fehler: ${e.message}`);
+      if (gen === state.gen && item.status === 'opening') failItem(item, `Interner Fehler: ${e.message}`);
     }).finally(() => { if (gen === state.gen) state.busy = false; });
   }
 
@@ -1137,7 +1165,7 @@
       if (entry) entry.old = true;
       else histSet(`L:${sig.leetifyId}`, { s: 'old' });
     }
-    if (entry) setTimeout(() => { if (state.active.has(entry.item.key)) { try { entry.tab.close(); } catch (_) { /* ignore */ } } }, 2500);
+    if (entry) setTimeout(() => { if (state.active.get(entry.item.key) === entry) { try { entry.tab.close(); } catch (_) { /* ignore */ } } }, 2500);
   });
 
   // ═════════════ Zeilen-Markierung (nur Attribute + CSS, kein Text im DOM) ═════════════
@@ -1387,7 +1415,7 @@
       render();
     };
     $('#ldu-reset').onclick = () => {
-      if (state.running) { log('Erst stoppen, dann Verlauf löschen.'); return; }
+      if (state.running || state.active.size) { log('Erst stoppen und offene Uploads abwarten, dann Verlauf löschen.'); return; }
       if (!confirm('Verlauf löschen? Matches, die noch "Upload Demo" zeigen, werden dann wieder versucht.')) return;
       GM_setValue('hist', {});
       hist = {};
@@ -1408,7 +1436,6 @@
     fillInputs();
     render();
     renderLog();
-    if (!GM_getValue('tourDone', false)) showTour(0);
   }
 
   function showTour(i) {
@@ -1425,7 +1452,7 @@
         <button class="pri" id="ldu-tnext">${i < TOUR.length - 1 ? 'Weiter →' : "Los geht's"}</button>
       </div>`;
     body.scrollTop = 0;
-    const close = () => { ov.remove(); GM_setValue('tourDone', true); };
+    const close = () => ov.remove();
     ov.querySelector('#ldu-tnext').onclick = () => (i < TOUR.length - 1 ? showTour(i + 1) : close());
     const p = ov.querySelector('#ldu-tprev');
     if (p) p.onclick = () => showTour(i - 1);
@@ -1449,6 +1476,7 @@
     if (!state.running) return state.active.size ? `🔄 ${state.active.size} Tab(s) laufen noch` : 'Bereit';
     if (state.paused) return '⏸ Pausiert';
     if (!onMatchesPage()) return '↩ Zurück zur Match-Liste wechseln';
+    if (state.waitingForPage) return 'Warte auf Match-Liste…';
     if (state.switching) return '📅 Stelle Zeitraum ein…';
     if (t < state.sleepUntil) return `💤 Nächste Suche in ${fmtS(state.sleepUntil - t)}`;
     if (t < state.pauseUntil) return `☕ Pause noch ${fmtS(state.pauseUntil - t)}`;
@@ -1471,8 +1499,8 @@
     const hs = $('#ldu-headstat');
     const head = state.running ? (state.paused ? '⏸' : `· ✅ ${c('ok')}`) : '';
     if (hs.textContent !== head) hs.textContent = head;
-    $('#ldu-start').disabled = state.running;
-    $('#ldu-test').disabled = state.running;
+    $('#ldu-start').disabled = state.running || state.active.size > 0;
+    $('#ldu-test').disabled = state.running || state.active.size > 0;
     $('#ldu-pause').disabled = !state.running;
     $('#ldu-pause').textContent = state.paused ? 'Fortsetzen' : 'Pause';
     $('#ldu-stop').disabled = !state.running;
@@ -1765,7 +1793,7 @@
       const tds = Array.from(tr.children).filter((c) => c.tagName === 'TD' && c.getAttribute('aria-hidden') !== 'true');
       if (tds.length < 8) return;
       const cells = tds.map((td) => aiClean(td.innerText || td.textContent));
-      const sc = cells.findIndex((c) => /^\d{1,2} : \d{1,2}$/.test(c));
+      const sc = cells.findIndex((c) => /^\d{1,2}\s*:\s*\d{1,2}$/.test(c));
       if (sc < 1) return;
       const table = tr.closest('table');
       if (!headers.length && table) {
@@ -1852,7 +1880,8 @@
   }
 
   function apiRow(mt, steam) {
-    const p = (mt.stats || []).find((s) => String(s.steam64_id) === steam);
+    if (!Array.isArray(mt?.stats)) return null;
+    const p = mt.stats.find((s) => s && String(s.steam64_id) === steam);
     if (!p) return null;
     const n = (x) => (x === null || x === undefined || x === '' ? NaN : Number(x));
     const per = (x, y) => (n(y) > 0 ? n(x) / n(y) : NaN);
@@ -2106,9 +2135,10 @@
     try { raw = await gmGetJson(`${API_BASE}/v3/profile/matches?steam64_id=${steam}`, hdr); } catch (e) { log(`🧠 API-Fehler (Matches): ${e.message}`); return; }
     let prof = null;
     try { prof = await gmGetJson(`${API_BASE}/v3/profile?steam64_id=${steam}`, hdr); } catch (e) { log(`🧠 Profil nicht geladen (${e.message}) – die Analyse läuft ohne Profil-Block.`); }
-    const list = Array.isArray(raw) ? raw : ((raw && (raw.matches || raw.recent_matches)) || []);
+    const list = Array.isArray(raw) ? raw : (raw?.matches ?? raw?.recent_matches);
+    if (!Array.isArray(list)) { log('🧠 Unerwartetes Format der API-Matchliste.'); return; }
     const all = list.map((mt) => apiRow(mt, steam)).filter(Boolean);
-    if (!all.length) { log(`🧠 Die API lieferte ${list.length} Matches, aber keine mit deiner Steam64-ID (${steam}). ID prüfen.`); return; }
+    if (!all.length) { log(`🧠 Die API lieferte ${list.length} Matches, aber keine mit deiner Steam64-ID. ID prüfen.`); return; }
     all.sort((x, y) => (Number.isFinite(y.ts) && Number.isFinite(x.ts) ? y.ts - x.ts : 0));
     const rows = all.slice(0, want);
     const defs = {};
@@ -2137,7 +2167,13 @@
     document.body.appendChild(wrap);
     const copy = async () => {
       try { await navigator.clipboard.writeText(text); wrap.querySelector('#ldu-ai-copy').textContent = '✅ Kopiert'; }
-      catch (_) { ta.focus(); ta.select(); try { document.execCommand('copy'); wrap.querySelector('#ldu-ai-copy').textContent = '✅ Kopiert'; } catch (__) { /* manuell */ } }
+      catch (_) {
+        ta.focus();
+        ta.select();
+        let copied = false;
+        try { copied = document.execCommand('copy'); } catch (__) { /* manuell kopieren */ }
+        wrap.querySelector('#ldu-ai-copy').textContent = copied ? '✅ Kopiert' : 'Text manuell kopieren';
+      }
     };
     wrap.querySelector('#ldu-ai-copy').onclick = copy;
     wrap.querySelector('#ldu-ai-close').onclick = () => wrap.remove();
