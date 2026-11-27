@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Leetify Bulk Demo Uploader
 // @namespace    denopeak.leetify.bulkupload
-// @version      3.5.1
+// @version      3.5.2
 // @author       ReeapeX
 // @homepageURL  https://github.com/ReeapeX/leetify-bulk-uploader
 // @supportURL   https://github.com/ReeapeX/leetify-bulk-uploader/issues
@@ -27,7 +27,7 @@
   'use strict';
 
   // Version kommt aus dem Header (@version) – nur noch an EINER Stelle pflegen
-  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.1'; } })();
+  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.2'; } })();
   // Muss ganz am Anfang passieren: die CSNADES-Extension entfernt ihre URL-Parameter kurz nach dem Laden
   const BOOT_URL = location.href;
   const BOOT_HISTLEN = history.length;
@@ -565,7 +565,8 @@
       const order = pref === 1 ? [...cals].reverse() : cals;
       const hit = order.find((c) => sameMonth(c.month, target));
       if (hit) return hit;
-      const cal = cals[Math.min(pref, cals.length - 1)];
+      const months = [...cals].sort((a, b) => a.month - b.month);
+      const cal = target < months[0].month ? months[0] : months[months.length - 1];
       const { prev, next } = arrows(cal);
       const btn = target < cal.month ? prev : next;
       if (!btn) throw new Error('Blätter-Pfeil im Kalender nicht gefunden');
@@ -603,7 +604,7 @@
     if (state.gen !== gen || !onMatchesPage()) throw new Error('Zeitraumwechsel abgebrochen');
   }
 
-  async function setRange(start, end, { force = false, gen = state.gen } = {}) {
+  async function setRange(start, end, { force = false, gen = state.gen, allowYesterday = false } = {}) {
     checkCalendarRun(gen);
     const want0 = `${ymd(start)} - ${ymd(end)}`;
     let field = findRangeField();
@@ -653,18 +654,19 @@
         // Leetify zeigt bei gekürztem Ende (heute gesperrt) das Ende teils 1–3 Tage früher an.
         // Wir akzeptieren das und arbeiten mit dem TATSÄCHLICH eingestellten Zeitraum weiter (unabhängig vom Datum).
         const slack = clamped ? 3 : 0;
-        const check = () => {
+        const check = (maxLag) => {
           const t = parseRange(fieldText(findRangeField() || field));
           if (!t) return null;
-          if (ymd(t[0]) !== ymd(start)) return null;
+          if (ymd(t[0]) !== ymd(start) || t[1] < t[0]) return null;
           const lag = Math.round((end - t[1]) / 864e5);
-          return lag >= 0 && lag <= slack ? t : null;
+          return lag >= 0 && lag <= maxLag ? t : null;
         };
-        const ok = await waitFor(() => !!check(), 4000);
+        let applied = await waitFor(() => check(slack), 4000);
+        // Das Feld kann erst beim Anwenden auf gestern begrenzen. Zuerst die exakte Auswahl abwarten.
+        if (!applied && allowYesterday && ymd(end) === ymd(today0())) applied = check(1);
         checkCalendarRun(gen);
-        if (ok) {
-          const t = check();
-          const realEnd = t[1];
+        if (applied) {
+          const realEnd = applied[1];
           if (realEnd.getTime() !== end.getTime()) log(`   ⚠️ Leetify zeigt nur bis ${dm(realEnd)} statt ${dm(end)} (Kalender-Eigenheit) – ${dm(end)} ist ggf. nicht in der Liste`);
           if (findPicker()) closePicker();
           return { how: 'ok', start, end: realEnd };
@@ -752,7 +754,7 @@
           : `📅 Zeitraum ${state.winIdx + 1}/${state.windows.length}: ${dm(w.start)} – ${dm(w.end)}${state.pass > 1 ? ` (Durchgang ${state.pass})` : ''}`);
         state.rangeTouched = true;
         const sigBefore = listSig();
-        const res = await setRange(w.start, w.end, { force: !!opts.reload && guard === 0 });
+        const res = await setRange(w.start, w.end, { force: !!opts.reload && guard === 0, allowYesterday: true });
         if (!state.running || gen !== state.gen) return;
         w.start = res.start; // evtl. gekürzt (gesperrter Tag)
         w.end = res.end;

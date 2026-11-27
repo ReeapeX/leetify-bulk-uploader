@@ -42,6 +42,10 @@ API-Key, Steam64-ID und Profil liegen **nur lokal im Speicher von Tampermonkey**
 
 ## Changelog
 
+### 3.5.2
+- Wenn Leetify einen bis heute gewählten Zeitraum beim Anwenden auf gestern kürzt, durchsucht der Autopilot den bestätigten Zeitraum. Das Log zeigt das tatsächlich erfasste Enddatum.
+- Bei einem Kalender mit zwei verknüpften Monaten blättert der Autopilot über den äußeren Pfeil in die gewünschte Richtung.
+
 ### 3.5.1
 - Start ist direkt erreichbar. Das Tutorial öffnet sich über `?`. Wenn Leetify die Liste oder das Datumsfeld noch lädt, wartet der Start bis zu 20 Sekunden.
 - Ein neuer Lauf scannt die aktuelle Auswahl. Deaktivierte Upload-Buttons werden übersprungen. Nach Stop laufen offene Tabs zu Ende. Verspätete Linkantworten und Kalenderklicks greifen nicht in den nächsten Lauf ein.

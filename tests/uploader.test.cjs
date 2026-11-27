@@ -198,30 +198,48 @@ test('Empty API result keeps player configuration out of the downloaded report',
   assert.match(report, /BERICHT/);
   for (const secret of Object.values(ai)) assert.equal(report.includes(secret), false);
 });
-test('March picker applies the requested day and reads the resulting en-dash range', async t => {
-  const p = await setup(t, '<input id="range" value="2026-03-01 – 2026-03-08">', { autoRange: true, daysBack: 1 });
-  await p.clock.setSystemTime(new Date('2027-03-18T12:01:00'));
-  await p.evaluate(row => {
+for (const scenario of [
+  { name: 'March picker applies the requested day and reads the resulting en-dash range', now: '2027-03-18', days: 1, expected: '2027-03-18 – 2027-03-18', header: 'March 2027' },
+  { name: 'Autopilot opens a demo when Apply silently shortens today to yesterday', now: '2026-11-27', days: 7, expected: '2026-11-21 – 2026-11-26', header: 'November 2026', shorten: true },
+  { name: 'Two linked calendars navigate back using the outer previous arrow', now: '2026-11-27', days: 7, expected: '2026-11-21 – 2026-11-27', header: 'November 2026', linked: true },
+]) test(scenario.name, async t => {
+  const p = await setup(t, '<input id="range" value="2026-03-01 – 2026-03-08">', { autoRange: true, daysBack: scenario.days });
+  await p.clock.setSystemTime(new Date(scenario.now + 'T12:01:00'));
+  await p.evaluate(({ row, scenario }) => {
     const field = document.querySelector('#range');
     field.onclick = () => {
       if (document.querySelector('#picker')) return;
       const picker = document.createElement('section');
       picker.id = 'picker';
-      picker.innerHTML = '<table><thead><tr><th>March 2027</th></tr></thead><tbody><tr>' +
+      picker.innerHTML = '<table><thead><tr><th>' + scenario.header + '</th></tr></thead><tbody><tr>' +
         Array.from({ length: 31 }, (_, i) => '<td>' + (i + 1) + '</td>').join('') +
         '</tr></tbody></table><button>Apply</button>';
+      if (scenario.linked) {
+        const left = picker.querySelector('table');
+        const right = left.cloneNode(true);
+        left.after(right);
+        left.querySelector('th').textContent = 'December 2026';
+        right.querySelector('th').textContent = 'January 2027';
+        left.querySelector('th').insertAdjacentHTML('beforebegin', '<th class="prev">←</th>');
+        right.querySelector('th').insertAdjacentHTML('beforebegin', '<th></th>');
+        left.querySelector('.prev').onclick = () => {
+          left.querySelector('th:last-child').textContent = 'November 2026';
+          right.querySelector('th:last-child').textContent = 'December 2026';
+        };
+      }
       document.body.prepend(picker);
       const selected = [];
       picker.querySelectorAll('td').forEach(cell => { cell.onclick = () => selected.push(cell.textContent); });
       picker.querySelector('button').onclick = () => {
-        field.value = selected.map(d => '2027-03-' + d.padStart(2, '0')).join(' – ');
+        if (scenario.shorten) selected[1] = String(Number(selected[1]) - 1);
+        field.value = selected.map(d => scenario.now.slice(0, 8) + d.padStart(2, '0')).join(' – ');
         picker.remove();
         document.body.insertAdjacentHTML('afterbegin', row);
       };
     };
-  }, row);
+  }, { row, scenario });
   await press(p, 'test');
   await p.clock.runFor(18000);
-  assert.equal(await p.locator('#range').inputValue(), '2027-03-18 – 2027-03-18');
+  assert.equal(await p.locator('#range').inputValue(), scenario.expected);
   assert.equal(await opened(p), 1);
 });
