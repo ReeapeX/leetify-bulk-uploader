@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Leetify Bulk Demo Uploader
 // @namespace    denopeak.leetify.bulkupload
-// @version      3.5.5
+// @version      3.5.6
 // @author       ReeapeX
 // @homepageURL  https://github.com/ReeapeX/leetify-bulk-uploader
 // @supportURL   https://github.com/ReeapeX/leetify-bulk-uploader/issues
@@ -27,7 +27,7 @@
   'use strict';
 
   // Version kommt aus dem Header (@version) – nur noch an EINER Stelle pflegen
-  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.5'; } })();
+  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.6'; } })();
   // Muss ganz am Anfang passieren: die CSNADES-Extension entfernt ihre URL-Parameter kurz nach dem Laden
   const BOOT_URL = location.href;
   const BOOT_HISTLEN = history.length;
@@ -185,6 +185,7 @@
     nextAt: 0, pauseUntil: 0, sleepUntil: 0, consecFails: 0,
     runOk: 0, runFail: 0,
     windows: [], winIdx: -1, pass: 1, passOpened: 0, truncSeen: 0,
+    onlineClock: null, clockRequest: null,
     // Überwachung
     gen: 0, lastProgress: 0, lastHb: 0, stalls: 0, runStart: 0, openedTotal: 0,
     windowKeys: new Set(), windowReloads: 0, reloadsTotal: 0, firstRowCheckDone: false,
@@ -229,8 +230,29 @@
   const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const dm = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.`;
   const addDays = (d, n) => { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() + n); return x; };
-  const today0 = () => { const d = new Date(now()); return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
+  const calendarNow = () => {
+    const clock = state.onlineClock;
+    return clock ? clock.epoch + (mono() - clock.measuredAt) : now();
+  };
+  const today0 = () => addDays(new Date(calendarNow()), 0);
   const textOf = (el) => (el && el.textContent ? el.textContent.replace(/\s+/g, ' ').trim() : '');
+
+  async function readLeetifyClock(signal) {
+    const url = new URL('/app/matches', location.origin);
+    url.searchParams.set('_ldu_clock', Math.random().toString(36).slice(2));
+    try {
+      const response = await fetch(url, {
+        method: 'HEAD', cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal,
+      });
+      const date = response.headers.get('Date');
+      const age = response.headers.get('Age');
+      const epoch = Date.parse(date);
+      if (!response.ok || (age !== null && age !== '0') || !Number.isFinite(epoch) || new Date(epoch).toUTCString() !== date) return null;
+      return { epoch, measuredAt: mono() };
+    } catch (_) {
+      return null;
+    }
+  }
 
   function log(msg) {
     logLines.unshift(`[${new Date().toLocaleTimeString('de-DE')}] ${msg}`);
@@ -321,7 +343,7 @@
     if (relative) {
       const count = Number(relative[1]) || (/^an?$/i.test(relative[1]) ? 1 : 0);
       const unit = relative[2].toLowerCase();
-      const date = new Date(now());
+      const date = new Date(calendarNow());
       if (unit === 'month') date.setMonth(date.getMonth() - count);
       else if (unit === 'year') date.setFullYear(date.getFullYear() - count);
       else date.setTime(date.getTime() - count * { second: 1000, minute: 60000, hour: 3600000, day: 86400000, week: 604800000 }[unit]);
@@ -1014,7 +1036,7 @@
     return false;
   }
 
-  function startRun(testMode) {
+  async function startRun(testMode) {
     if (state.running || state.active.size) return;
     const lock = GM_getValue('lock', null);
     if (lock && lock.id !== TAB_ID && now() - lock.t < 6000) {
@@ -1027,22 +1049,38 @@
       nextAt: 0, pauseUntil: 0, sleepUntil: 0, consecFails: 0, runOk: 0, runFail: 0, truncSeen: 0,
       stalls: 0, runStart: now(), openedTotal: 0, reloadsTotal: 0, lastHb: 0, firstRowCheckDone: false,
     });
-    state.gen++;
+    const gen = ++state.gen;
     queue.length = 0; // Nur die aktuelle Auswahl gehört zum neuen Lauf.
     state.waitingForPage = true;
     state.partialReason = '';
     state.missedDates = new Set();
-    progress();
-    startPass(1);
     const f0 = findRangeField();
     state.origRange = f0 ? normRange(fieldText(f0)) : null; // nach dem Lauf wiederherstellen
     state.rangeTouched = false;
-    const { found } = scan();
     GM_setValue('lock', { id: TAB_ID, t: now() });
+    progress();
     const what = testMode ? 'Test mit 1 Demo' : `Start – ${MODES[cfg.mode]?.label || 'Custom'}`;
+    ev('run_start', what, { version: VERSION, test: !!testMode, cfg: { ...cfg } });
+
+    if (cfg.autoRange || cfg.maxAgeDays > 0) {
+      const request = new AbortController();
+      state.clockRequest = request;
+      state.busy = true;
+      render();
+      wtimeout(() => request.abort(), 2500);
+      const clock = await readLeetifyClock(request.signal);
+      if (gen !== state.gen || !stillOwnsRun()) return;
+      state.clockRequest = null;
+      state.onlineClock = clock;
+      state.busy = false;
+      const today = ymd(today0());
+      log(clock ? `🕒 Leetify-Serverzeit: ${today} (Browser-Zeitzone).`
+        : `⚠️ Online-Zeitprüfung nicht verfügbar. Verwende Gerätezeit: ${today}.`);
+    }
+
+    startPass(1);
+    const found = onMatchesPage() ? scan().found : 0;
     log(`▶ ${what}${cfg.autoRange ? ` · Autopilot: letzte ${cfg.daysBack} Tage in ${state.windows.length} Schritten` : ` · ${found} sichtbar`}`);
-    const cfgCopy = { ...cfg };
-    ev('run_start', what, { version: VERSION, test: !!testMode, cfg: cfgCopy });
     render();
   }
 
@@ -1051,6 +1089,9 @@
     if (state.switching && findPicker()) closePicker();
     state.running = false;
     state.gen++;
+    state.clockRequest?.abort();
+    state.clockRequest = null;
+    state.onlineClock = null;
     state.busy = false;
     state.switching = false;
     state.paused = false;
@@ -1564,6 +1605,7 @@
     if (!state.running) return state.active.size ? `🔄 ${state.active.size} Tab(s) laufen noch` : 'Bereit';
     if (state.paused) return '⏸ Pausiert';
     if (!onMatchesPage()) return '↩ Zurück zur Match-Liste wechseln';
+    if (state.clockRequest) return '🕒 Prüfe Leetify-Serverzeit…';
     if (state.waitingForPage) return 'Warte auf Match-Liste…';
     if (state.partialReason) return 'Zeitraumsuche unvollständig · bearbeite sichtbare Demos';
     if (state.switching) return '📅 Stelle Zeitraum ein…';
