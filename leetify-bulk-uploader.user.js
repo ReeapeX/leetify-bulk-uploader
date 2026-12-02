@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Leetify Bulk Demo Uploader
 // @namespace    denopeak.leetify.bulkupload
-// @version      3.5.4
+// @version      3.5.5
 // @author       ReeapeX
 // @homepageURL  https://github.com/ReeapeX/leetify-bulk-uploader
 // @supportURL   https://github.com/ReeapeX/leetify-bulk-uploader/issues
@@ -27,7 +27,7 @@
   'use strict';
 
   // Version kommt aus dem Header (@version) – nur noch an EINER Stelle pflegen
-  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.4'; } })();
+  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.5'; } })();
   // Muss ganz am Anfang passieren: die CSNADES-Extension entfernt ihre URL-Parameter kurz nach dem Laden
   const BOOT_URL = location.href;
   const BOOT_HISTLEN = history.length;
@@ -641,74 +641,100 @@
     if (state.gen !== gen || !onMatchesPage()) throw new Error('Zeitraumwechsel abgebrochen');
   }
 
-  async function setRange(start, end, { force = false, gen = state.gen, allowYesterday = false } = {}) {
+  async function openPicker(field, mode, gen) {
+    checkCalendarRun(gen);
+    if (!findPicker()) {
+      try { field.focus(); } catch (_) { /* ignore */ }
+      clickEl(field, mode);
+    }
+    const picker = await waitFor(findPicker, 4000);
+    checkCalendarRun(gen);
+    if (!picker) throw new Error('Kalender öffnet sich nicht');
+    return picker;
+  }
+
+  function applyPicker(mode, sigBefore) {
+    const apply = findPicker()?.apply;
+    if (!apply || isDisabledCell(apply)) return sigBefore;
+    const sigBeforeApply = listSig();
+    clickEl(apply, mode);
+    return sigBeforeApply;
+  }
+
+  async function setRange(start, end, { force = false, gen = state.gen, recent = false } = {}) {
     checkCalendarRun(gen);
     const want0 = `${ymd(start)} - ${ymd(end)}`;
     let field = findRangeField();
     if (!field) throw new Error('Datumsfeld ("Current period") nicht gefunden');
     if (normRange(fieldText(field)) === want0) {
-      if (!force) return { how: 'unverändert', start, end };
+      if (!force) return { start, end, sigBefore: null };
       // gleiche Auswahl lädt nichts neu → kurz einen anderen Tag wählen und zurück
       const tmp = start.getTime() === end.getTime() ? addDays(start, -1) : end;
       await setRange(tmp, tmp, { gen });
       await sleep(300);
     }
+    const span = Math.round((end - start) / 864e5) + 1;
+    const presetLabel = recent && !force && [7, 15, 30].includes(span) ? new RegExp(`^last ${span} days$`, 'i') : null;
     let lastErr = null;
     for (const mode of ['full', 'simple']) { // 2 Klick-Varianten, falls der Kalender auf eine nicht reagiert
       try {
         checkCalendarRun(gen);
         field = findRangeField() || field;
-        if (!findPicker()) {
-          try { field.focus(); } catch (_) { /* ignore */ }
-          clickEl(field, mode);
+        let pk = await openPicker(field, mode, gen);
+        if (presetLabel && mode === 'full') {
+          const preset = deepestWithText(pk.root, presetLabel);
+          if (isVisible(preset) && !isDisabledCell(preset)) {
+            const sigBeforePreset = listSig();
+            clickEl(preset, mode);
+            await sleep(200);
+            checkCalendarRun(gen);
+            const sigBefore = applyPicker(mode, sigBeforePreset);
+            const applied = await waitFor(() => normRange(fieldText(findRangeField() || field)) === want0, 2000);
+            checkCalendarRun(gen);
+            if (findPicker()) closePicker();
+            if (applied) return { start, end, sigBefore };
+            field = findRangeField() || field;
+            pk = await openPicker(field, mode, gen);
+          }
         }
-        const pk = await waitFor(findPicker, 4000);
-        checkCalendarRun(gen);
-        if (!pk) throw new Error('Kalender öffnet sich nicht');
         const custom = deepestWithText(pk.root, /^custom range$/i);
         if (custom) { clickEl(custom, mode); await sleep(200); }
-        const origEnd = end;
-        end = await clampEnd(origEnd, gen);
-        if (start > end) start = end;
-        const clamped = end.getTime() !== origEnd.getTime();
-        if (end.getTime() !== origEnd.getTime() && mode === 'full') log(`   (${dm(origEnd)} ist im Kalender noch gesperrt → bis ${dm(end)})`);
-        const want = `${ymd(start)} - ${ymd(end)}`;
         const c1 = await navigateTo(0, start, gen);
         const d1 = dayCell(c1, start.getDate());
         if (!d1) throw new Error(`Tag ${ymd(start)} im Kalender nicht gefunden`);
         if (isDisabledCell(d1)) throw new Error(`Tag ${ymd(start)} ist im Kalender gesperrt`);
         clickEl(d1, mode);
         await sleep(200);
-        const c2 = await navigateTo(1, end, gen);
-        const d2 = dayCell(c2, end.getDate());
-        if (!d2) throw new Error(`Tag ${ymd(end)} im Kalender nicht gefunden`);
-        if (isDisabledCell(d2)) throw new Error(`Tag ${ymd(end)} ist im Kalender gesperrt`);
+        // Erst nach dem Startklick begrenzt der Picker das Enddatum für die neue Auswahl.
+        const selectableEnd = await clampEnd(end, gen);
+        if (selectableEnd < start) throw new Error(`Kein Enddatum ab ${ymd(start)} im Kalender wählbar`);
+        const c2 = await navigateTo(1, selectableEnd, gen);
+        const d2 = dayCell(c2, selectableEnd.getDate());
+        if (!d2 || isDisabledCell(d2)) throw new Error(`Tag ${ymd(selectableEnd)} ist im Kalender nicht wählbar`);
+        // Ein zuvor verworfenes Preset kann die Liste bereits geändert haben.
+        const sigBeforeEnd = listSig();
         clickEl(d2, mode);
         await sleep(200);
         checkCalendarRun(gen);
-        const pk2 = findPicker();
-        if (pk2 && pk2.apply) clickEl(pk2.apply, mode);
-        // Leetify zeigt bei gekürztem Ende (heute gesperrt) das Ende teils 1–3 Tage früher an.
-        // Wir akzeptieren das und arbeiten mit dem TATSÄCHLICH eingestellten Zeitraum weiter (unabhängig vom Datum).
-        const slack = clamped ? 3 : 0;
+        const sigBefore = applyPicker(mode, sigBeforeEnd);
         const check = (maxLag) => {
           const t = parseRange(fieldText(findRangeField() || field));
           if (!t) return null;
           if (ymd(t[0]) !== ymd(start) || t[1] < t[0]) return null;
-          const lag = Math.round((end - t[1]) / 864e5);
+          const lag = Math.round((selectableEnd - t[1]) / 864e5);
           return lag >= 0 && lag <= maxLag ? t : null;
         };
-        let applied = await waitFor(() => check(slack), 4000);
+        let applied = await waitFor(() => check(0), 4000);
         // Das Feld kann erst beim Anwenden auf gestern begrenzen. Zuerst die exakte Auswahl abwarten.
-        if (!applied && allowYesterday && ymd(end) === ymd(today0())) applied = check(1);
+        if (!applied && recent && ymd(selectableEnd) === ymd(end)) applied = check(1);
         checkCalendarRun(gen);
         if (applied) {
           const realEnd = applied[1];
-          if (realEnd.getTime() !== end.getTime()) log(`   ⚠️ Leetify zeigt nur bis ${dm(realEnd)} statt ${dm(end)} (Kalender-Eigenheit) – ${dm(end)} ist ggf. nicht in der Liste`);
+          if (realEnd < end) log(`   ⚠️ Leetify zeigt nur bis ${dm(realEnd)}. Gewünscht war bis ${dm(end)}. Spätere Matches fehlen in diesem Suchfenster.`);
           if (findPicker()) closePicker();
-          return { how: 'ok', start, end: realEnd };
+          return { start, end: realEnd, sigBefore };
         }
-        lastErr = new Error(`Datumsfeld zeigt "${fieldText(findRangeField() || field)}" statt "${want}"`);
+        lastErr = new Error(`Datumsfeld zeigt "${fieldText(findRangeField() || field)}" statt "${ymd(start)} - ${ymd(selectableEnd)}"`);
       } catch (e) { checkCalendarRun(gen); lastErr = e; }
       closePicker();
       await sleep(400);
@@ -794,14 +820,13 @@
           ? `🔄 Lade Zeitraum ${dm(w.start)} – ${dm(w.end)} neu`
           : `📅 Zeitraum ${state.winIdx + 1}/${state.windows.length}: ${dm(w.start)} – ${dm(w.end)}${state.pass > 1 ? ` (Durchgang ${state.pass})` : ''}`);
         state.rangeTouched = true;
-        const sigBefore = listSig();
-        const res = await setRange(w.start, w.end, { force: !!opts.reload && guard === 0, allowYesterday: true });
+        const requestedEnd = w.end;
+        const res = await setRange(w.start, requestedEnd, { force: !!opts.reload && guard === 0, recent: state.winIdx === 0 });
         if (!state.running || gen !== state.gen) return;
-        for (let d = addDays(res.end, 1); d <= w.end; d = addDays(d, 1)) state.missedDates.add(ymd(d));
+        for (let d = addDays(res.end, 1); d <= requestedEnd; d = addDays(d, 1)) state.missedDates.add(ymd(d));
         for (let d = res.start; d <= res.end; d = addDays(d, 1)) state.missedDates.delete(ymd(d));
-        w.start = res.start; // evtl. gekürzt (gesperrter Tag)
-        w.end = res.end;
-        const rd = await waitListReady(w, res.how === 'unverändert' ? null : sigBefore);
+        w = { start: res.start, end: res.end };
+        const rd = await waitListReady(w, res.sigBefore);
         if (!state.running || gen !== state.gen) return;
         lastReadyUploads = rd.uploads || 0;
         if (!rd.ok) {
@@ -811,7 +836,7 @@
         const span = Math.round((w.end - w.start) / 864e5) + 1;
         if (isTruncated() && span > 1) {
           const mid = addDays(w.start, Math.floor(span / 2) - 1);
-          state.windows.splice(state.winIdx, 1, { start: addDays(mid, 1), end: w.end }, { start: w.start, end: mid });
+          state.windows.splice(state.winIdx, 1, { start: addDays(mid, 1), end: requestedEnd }, { start: w.start, end: mid });
           state.truncSeen++;
           log('   Mehr als 120 Matches im Zeitraum – teile ihn auf.');
           continue;

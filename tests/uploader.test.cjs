@@ -9,8 +9,8 @@ after(async () => { await browser?.close(); });
 const row = '<a href="https://www.faceit.com/en/cs2/room/demo?leetifyExtension=importAndClose">Upload Demo</a>';
 const url = 'https://leetify.com/app/matches';
 
-async function setup(t, html = '', cfg = {}, storage = {}, { worker = false, entryUrl = url } = {}) {
-  const page = await browser.newPage();
+async function setup(t, html = '', cfg = {}, storage = {}, { worker = false, entryUrl = url, timezoneId } = {}) {
+  const page = await browser.newPage({ timezoneId });
   t.after(() => page.close());
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
@@ -248,6 +248,145 @@ for (const scenario of [
 function datedRow(id, date, source = 'FACEIT') {
   return '<tr><td>' + row.replace('/demo?', '/' + id + '?') + '</td><td>' + date + '</td><td>' + source + '</td></tr>';
 }
+
+async function installRecentPicker(page, { presetCap = null, customCap = null, unlockAfterStart = false, applyPreset = false, todayListDelay = 0 } = {}) {
+  await page.evaluate(({ presetCap, customCap, unlockAfterStart, applyPreset, todayListDelay, row }) => {
+    const field = document.querySelector('#range');
+    const format = (year, month, day) => `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    const iso = date => format(date.getFullYear(), date.getMonth(), date.getDate());
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') document.querySelector('#picker')?.remove(); });
+    field.onclick = () => {
+      if (document.querySelector('#picker')) return;
+      const today = new Date();
+      const picker = document.createElement('section');
+      picker.id = 'picker';
+      picker.innerHTML = '<ul><li>Last 7 Days</li><li>Last 15 Days</li><li>Last 30 Days</li><li>Custom range</li></ul>';
+      const apply = document.createElement('button');
+      apply.textContent = 'Apply';
+      let selected = [];
+      const commit = () => {
+        if (selected.length !== 2) return;
+        const [start, end] = selected;
+        field.value = `${start} – ${end}`;
+        picker.remove();
+        const updateList = () => {
+          document.querySelector('#matches').innerHTML = '<tr><td>' + row.replace('/demo?', `/${end}?`) + '</td><td>' + end + '</td></tr>';
+        };
+        if (todayListDelay && end === iso(today)) setTimeout(updateList, todayListDelay);
+        else updateList();
+      };
+      for (const offset of [-1, 0]) {
+        const month = new Date(today.getFullYear(), today.getMonth() + offset, 1);
+        const year = month.getFullYear();
+        const index = month.getMonth();
+        const table = document.createElement('table');
+        const label = month.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+        table.innerHTML = `<thead><tr><th>${label}</th></tr></thead><tbody><tr></tr></tbody>`;
+        for (let day = 1; day <= new Date(year, index + 1, 0).getDate(); day++) {
+          const date = format(year, index, day);
+          const cell = table.querySelector('tbody tr').insertCell();
+          cell.textContent = day;
+          if (date > (customCap || iso(today))) cell.classList.add('disabled');
+          cell.onclick = () => {
+            if (cell.classList.contains('disabled')) return;
+            selected.push(date);
+            if (selected.length === 1 && unlockAfterStart) {
+              picker.querySelectorAll('td[data-unlock]').forEach(item => item.classList.remove('disabled'));
+            }
+          };
+          if (date <= iso(today)) cell.dataset.unlock = '';
+        }
+        picker.append(table);
+      }
+      for (const preset of picker.querySelectorAll('li')) {
+        preset.onclick = () => {
+          const days = Number(preset.textContent.match(/\d+/)?.[0]);
+          if (!days) return;
+          const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1);
+          selected = [iso(start), presetCap || iso(today)];
+          if (!applyPreset) commit();
+        };
+      }
+      apply.onclick = commit;
+      picker.append(apply);
+      document.body.prepend(picker);
+    };
+  }, { presetCap, customCap, unlockAfterStart, applyPreset, todayListDelay, row });
+}
+
+test('Start includes the current day on both runs in the same tab, through a stale November calendar', async t => {
+  const p = await setup(t, '<input id="range" value="2026-11-24 – 2026-11-29"><table id="matches"></table>',
+    { autoRange: true, daysBack: 7 });
+  await installRecentPicker(p, { customCap: '2026-11-29' });
+  await p.clock.setSystemTime(new Date('2026-12-02T12:01:00'));
+  await press(p, 'start');
+  await p.clock.runFor(18000);
+  assert.equal(await p.locator('#range').inputValue(), '2026-11-26 – 2026-12-02');
+  assert.match(await p.evaluate(() => tabs[0]?.url), /room\/2026-12-02\?/);
+
+  await press(p, 'stop');
+  await p.evaluate(() => tabs[0].close());
+  await p.clock.runFor(6000);
+  await p.clock.setSystemTime(new Date('2026-12-09T12:01:00'));
+  await press(p, 'start');
+  await p.clock.runFor(18000);
+  assert.equal(await p.locator('#range').inputValue(), '2026-12-03 – 2026-12-09');
+  assert.match(await p.evaluate(() => tabs[1]?.url), /room\/2026-12-09\?/);
+});
+
+for (const scenario of [
+  { zone: 'America/Los_Angeles', instant: '2026-12-02T03:00:00Z', expected: '2026-11-25 – 2026-12-01', end: '2026-12-01' },
+  { zone: 'Pacific/Auckland', instant: '2026-12-01T14:00:00Z', expected: '2026-11-26 – 2026-12-02', end: '2026-12-02' },
+]) test(`Start uses browser-local today near midnight in ${scenario.zone}`, async t => {
+  const p = await setup(t, '<input id="range" value="2026-11-24 – 2026-11-29"><table id="matches"></table>',
+    { autoRange: true, daysBack: 7 }, {}, { timezoneId: scenario.zone });
+  await installRecentPicker(p, { customCap: '2026-11-29' });
+  await p.clock.setSystemTime(new Date(scenario.instant));
+  await press(p, 'start');
+  await p.clock.runFor(18000);
+  assert.equal(await p.locator('#range').inputValue(), scenario.expected);
+  assert.equal(await p.evaluate(() => new URL(tabs[0].url).pathname), `/en/cs2/room/${scenario.end}`);
+});
+
+test('A stale recent preset falls back to a custom range through today across New Year', async t => {
+  const p = await setup(t, '<input id="range" value="2026-12-24 – 2026-12-29"><table id="matches"></table>',
+    { autoRange: true, daysBack: 7 });
+  await installRecentPicker(p, { presetCap: '2026-12-30', customCap: '2026-12-30', unlockAfterStart: true, todayListDelay: 5000 });
+  await p.clock.setSystemTime(new Date('2027-01-02T12:01:00'));
+  await press(p, 'start');
+  await p.clock.runFor(22000);
+  assert.equal(await p.locator('#range').inputValue(), '2026-12-27 – 2027-01-02');
+  assert.match(await p.evaluate(() => tabs[0]?.url), /room\/2027-01-02\?/);
+});
+
+test('Start reports each missed day when neither the preset nor the calendar can include it', async t => {
+  const p = await setup(t, '<input id="range" value="2026-11-24 – 2026-11-29"><table id="matches"></table>',
+    { autoRange: true, daysBack: 7, autoPasses: 1 });
+  await installRecentPicker(p, { presetCap: '2026-11-29', customCap: '2026-11-29' });
+  await p.clock.setSystemTime(new Date('2026-12-02T12:01:00'));
+  await press(p, 'start');
+  await p.clock.runFor(22000);
+  assert.equal(await p.locator('#range').inputValue(), '2026-11-26 – 2026-11-29');
+  assert.match(await p.evaluate(() => tabs[0]?.url), /room\/2026-11-29\?/);
+  await p.evaluate(() => tabs[0].close());
+  await p.clock.runFor(22000);
+  assert.match(await p.locator('#ldu-log').innerText(), /ausgelassene Tage: 2026-11-30, 2026-12-01, 2026-12-02/);
+});
+
+for (const scenario of [
+  { days: 15, expected: '2026-11-18 – 2026-12-02' },
+  { days: 30, expected: '2026-11-03 – 2026-12-02' },
+]) test(`Last ${scenario.days} Days also works when the preset requires Apply`, async t => {
+  const p = await setup(t, '<input id="range" value="2026-11-24 – 2026-11-29"><table id="matches"></table>',
+    { autoRange: true, daysBack: scenario.days, windowDays: scenario.days });
+  await installRecentPicker(p, { customCap: '2026-11-29', applyPreset: true });
+  await p.clock.setSystemTime(new Date('2026-12-02T12:01:00'));
+  await press(p, 'start');
+  await p.clock.runFor(18000);
+  assert.equal(await p.locator('#range').inputValue(), scenario.expected);
+  assert.match(await p.evaluate(() => tabs[0]?.url), /room\/2026-12-02\?/);
+});
+
 test('Broken calendar processes only visible dated matches within the configured scope', async t => {
   const html = '<table>' + datedRow('recent','12 hours ago') + datedRow('historic','2 weeks ago') +
     datedRow('unknown','?') + datedRow('other','today','Premier') + '</table>';
