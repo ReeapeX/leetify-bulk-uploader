@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Leetify Bulk Demo Uploader
 // @namespace    denopeak.leetify.bulkupload
-// @version      3.5.4
+// @version      3.5.6
 // @author       ReeapeX
 // @homepageURL  https://github.com/ReeapeX/leetify-bulk-uploader
 // @supportURL   https://github.com/ReeapeX/leetify-bulk-uploader/issues
@@ -27,7 +27,7 @@
   'use strict';
 
   // Version kommt aus dem Header (@version) – nur noch an EINER Stelle pflegen
-  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.4'; } })();
+  const VERSION = (() => { try { return GM_info.script.version; } catch (_) { return '3.5.6'; } })();
   // Muss ganz am Anfang passieren: die CSNADES-Extension entfernt ihre URL-Parameter kurz nach dem Laden
   const BOOT_URL = location.href;
   const BOOT_HISTLEN = history.length;
@@ -185,6 +185,7 @@
     nextAt: 0, pauseUntil: 0, sleepUntil: 0, consecFails: 0,
     runOk: 0, runFail: 0,
     windows: [], winIdx: -1, pass: 1, passOpened: 0, truncSeen: 0,
+    onlineClock: null, clockRequest: null,
     // Überwachung
     gen: 0, lastProgress: 0, lastHb: 0, stalls: 0, runStart: 0, openedTotal: 0,
     windowKeys: new Set(), windowReloads: 0, reloadsTotal: 0, firstRowCheckDone: false,
@@ -229,8 +230,29 @@
   const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const dm = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.`;
   const addDays = (d, n) => { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); x.setDate(x.getDate() + n); return x; };
-  const today0 = () => { const d = new Date(now()); return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
+  const calendarNow = () => {
+    const clock = state.onlineClock;
+    return clock ? clock.epoch + (mono() - clock.measuredAt) : now();
+  };
+  const today0 = () => addDays(new Date(calendarNow()), 0);
   const textOf = (el) => (el && el.textContent ? el.textContent.replace(/\s+/g, ' ').trim() : '');
+
+  async function readLeetifyClock(signal) {
+    const url = new URL('/app/matches', location.origin);
+    url.searchParams.set('_ldu_clock', Math.random().toString(36).slice(2));
+    try {
+      const response = await fetch(url, {
+        method: 'HEAD', cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal,
+      });
+      const date = response.headers.get('Date');
+      const age = response.headers.get('Age');
+      const epoch = Date.parse(date);
+      if (!response.ok || (age !== null && age !== '0') || !Number.isFinite(epoch) || new Date(epoch).toUTCString() !== date) return null;
+      return { epoch, measuredAt: mono() };
+    } catch (_) {
+      return null;
+    }
+  }
 
   function log(msg) {
     logLines.unshift(`[${new Date().toLocaleTimeString('de-DE')}] ${msg}`);
@@ -321,7 +343,7 @@
     if (relative) {
       const count = Number(relative[1]) || (/^an?$/i.test(relative[1]) ? 1 : 0);
       const unit = relative[2].toLowerCase();
-      const date = new Date(now());
+      const date = new Date(calendarNow());
       if (unit === 'month') date.setMonth(date.getMonth() - count);
       else if (unit === 'year') date.setFullYear(date.getFullYear() - count);
       else date.setTime(date.getTime() - count * { second: 1000, minute: 60000, hour: 3600000, day: 86400000, week: 604800000 }[unit]);
@@ -641,74 +663,100 @@
     if (state.gen !== gen || !onMatchesPage()) throw new Error('Zeitraumwechsel abgebrochen');
   }
 
-  async function setRange(start, end, { force = false, gen = state.gen, allowYesterday = false } = {}) {
+  async function openPicker(field, mode, gen) {
+    checkCalendarRun(gen);
+    if (!findPicker()) {
+      try { field.focus(); } catch (_) { /* ignore */ }
+      clickEl(field, mode);
+    }
+    const picker = await waitFor(findPicker, 4000);
+    checkCalendarRun(gen);
+    if (!picker) throw new Error('Kalender öffnet sich nicht');
+    return picker;
+  }
+
+  function applyPicker(mode, sigBefore) {
+    const apply = findPicker()?.apply;
+    if (!apply || isDisabledCell(apply)) return sigBefore;
+    const sigBeforeApply = listSig();
+    clickEl(apply, mode);
+    return sigBeforeApply;
+  }
+
+  async function setRange(start, end, { force = false, gen = state.gen, recent = false } = {}) {
     checkCalendarRun(gen);
     const want0 = `${ymd(start)} - ${ymd(end)}`;
     let field = findRangeField();
     if (!field) throw new Error('Datumsfeld ("Current period") nicht gefunden');
     if (normRange(fieldText(field)) === want0) {
-      if (!force) return { how: 'unverändert', start, end };
+      if (!force) return { start, end, sigBefore: null };
       // gleiche Auswahl lädt nichts neu → kurz einen anderen Tag wählen und zurück
       const tmp = start.getTime() === end.getTime() ? addDays(start, -1) : end;
       await setRange(tmp, tmp, { gen });
       await sleep(300);
     }
+    const span = Math.round((end - start) / 864e5) + 1;
+    const presetLabel = recent && !force && [7, 15, 30].includes(span) ? new RegExp(`^last ${span} days$`, 'i') : null;
     let lastErr = null;
     for (const mode of ['full', 'simple']) { // 2 Klick-Varianten, falls der Kalender auf eine nicht reagiert
       try {
         checkCalendarRun(gen);
         field = findRangeField() || field;
-        if (!findPicker()) {
-          try { field.focus(); } catch (_) { /* ignore */ }
-          clickEl(field, mode);
+        let pk = await openPicker(field, mode, gen);
+        if (presetLabel && mode === 'full') {
+          const preset = deepestWithText(pk.root, presetLabel);
+          if (isVisible(preset) && !isDisabledCell(preset)) {
+            const sigBeforePreset = listSig();
+            clickEl(preset, mode);
+            await sleep(200);
+            checkCalendarRun(gen);
+            const sigBefore = applyPicker(mode, sigBeforePreset);
+            const applied = await waitFor(() => normRange(fieldText(findRangeField() || field)) === want0, 2000);
+            checkCalendarRun(gen);
+            if (findPicker()) closePicker();
+            if (applied) return { start, end, sigBefore };
+            field = findRangeField() || field;
+            pk = await openPicker(field, mode, gen);
+          }
         }
-        const pk = await waitFor(findPicker, 4000);
-        checkCalendarRun(gen);
-        if (!pk) throw new Error('Kalender öffnet sich nicht');
         const custom = deepestWithText(pk.root, /^custom range$/i);
         if (custom) { clickEl(custom, mode); await sleep(200); }
-        const origEnd = end;
-        end = await clampEnd(origEnd, gen);
-        if (start > end) start = end;
-        const clamped = end.getTime() !== origEnd.getTime();
-        if (end.getTime() !== origEnd.getTime() && mode === 'full') log(`   (${dm(origEnd)} ist im Kalender noch gesperrt → bis ${dm(end)})`);
-        const want = `${ymd(start)} - ${ymd(end)}`;
         const c1 = await navigateTo(0, start, gen);
         const d1 = dayCell(c1, start.getDate());
         if (!d1) throw new Error(`Tag ${ymd(start)} im Kalender nicht gefunden`);
         if (isDisabledCell(d1)) throw new Error(`Tag ${ymd(start)} ist im Kalender gesperrt`);
         clickEl(d1, mode);
         await sleep(200);
-        const c2 = await navigateTo(1, end, gen);
-        const d2 = dayCell(c2, end.getDate());
-        if (!d2) throw new Error(`Tag ${ymd(end)} im Kalender nicht gefunden`);
-        if (isDisabledCell(d2)) throw new Error(`Tag ${ymd(end)} ist im Kalender gesperrt`);
+        // Erst nach dem Startklick begrenzt der Picker das Enddatum für die neue Auswahl.
+        const selectableEnd = await clampEnd(end, gen);
+        if (selectableEnd < start) throw new Error(`Kein Enddatum ab ${ymd(start)} im Kalender wählbar`);
+        const c2 = await navigateTo(1, selectableEnd, gen);
+        const d2 = dayCell(c2, selectableEnd.getDate());
+        if (!d2 || isDisabledCell(d2)) throw new Error(`Tag ${ymd(selectableEnd)} ist im Kalender nicht wählbar`);
+        // Ein zuvor verworfenes Preset kann die Liste bereits geändert haben.
+        const sigBeforeEnd = listSig();
         clickEl(d2, mode);
         await sleep(200);
         checkCalendarRun(gen);
-        const pk2 = findPicker();
-        if (pk2 && pk2.apply) clickEl(pk2.apply, mode);
-        // Leetify zeigt bei gekürztem Ende (heute gesperrt) das Ende teils 1–3 Tage früher an.
-        // Wir akzeptieren das und arbeiten mit dem TATSÄCHLICH eingestellten Zeitraum weiter (unabhängig vom Datum).
-        const slack = clamped ? 3 : 0;
+        const sigBefore = applyPicker(mode, sigBeforeEnd);
         const check = (maxLag) => {
           const t = parseRange(fieldText(findRangeField() || field));
           if (!t) return null;
           if (ymd(t[0]) !== ymd(start) || t[1] < t[0]) return null;
-          const lag = Math.round((end - t[1]) / 864e5);
+          const lag = Math.round((selectableEnd - t[1]) / 864e5);
           return lag >= 0 && lag <= maxLag ? t : null;
         };
-        let applied = await waitFor(() => check(slack), 4000);
+        let applied = await waitFor(() => check(0), 4000);
         // Das Feld kann erst beim Anwenden auf gestern begrenzen. Zuerst die exakte Auswahl abwarten.
-        if (!applied && allowYesterday && ymd(end) === ymd(today0())) applied = check(1);
+        if (!applied && recent && ymd(selectableEnd) === ymd(end)) applied = check(1);
         checkCalendarRun(gen);
         if (applied) {
           const realEnd = applied[1];
-          if (realEnd.getTime() !== end.getTime()) log(`   ⚠️ Leetify zeigt nur bis ${dm(realEnd)} statt ${dm(end)} (Kalender-Eigenheit) – ${dm(end)} ist ggf. nicht in der Liste`);
+          if (realEnd < end) log(`   ⚠️ Leetify zeigt nur bis ${dm(realEnd)}. Gewünscht war bis ${dm(end)}. Spätere Matches fehlen in diesem Suchfenster.`);
           if (findPicker()) closePicker();
-          return { how: 'ok', start, end: realEnd };
+          return { start, end: realEnd, sigBefore };
         }
-        lastErr = new Error(`Datumsfeld zeigt "${fieldText(findRangeField() || field)}" statt "${want}"`);
+        lastErr = new Error(`Datumsfeld zeigt "${fieldText(findRangeField() || field)}" statt "${ymd(start)} - ${ymd(selectableEnd)}"`);
       } catch (e) { checkCalendarRun(gen); lastErr = e; }
       closePicker();
       await sleep(400);
@@ -794,14 +842,13 @@
           ? `🔄 Lade Zeitraum ${dm(w.start)} – ${dm(w.end)} neu`
           : `📅 Zeitraum ${state.winIdx + 1}/${state.windows.length}: ${dm(w.start)} – ${dm(w.end)}${state.pass > 1 ? ` (Durchgang ${state.pass})` : ''}`);
         state.rangeTouched = true;
-        const sigBefore = listSig();
-        const res = await setRange(w.start, w.end, { force: !!opts.reload && guard === 0, allowYesterday: true });
+        const requestedEnd = w.end;
+        const res = await setRange(w.start, requestedEnd, { force: !!opts.reload && guard === 0, recent: state.winIdx === 0 });
         if (!state.running || gen !== state.gen) return;
-        for (let d = addDays(res.end, 1); d <= w.end; d = addDays(d, 1)) state.missedDates.add(ymd(d));
+        for (let d = addDays(res.end, 1); d <= requestedEnd; d = addDays(d, 1)) state.missedDates.add(ymd(d));
         for (let d = res.start; d <= res.end; d = addDays(d, 1)) state.missedDates.delete(ymd(d));
-        w.start = res.start; // evtl. gekürzt (gesperrter Tag)
-        w.end = res.end;
-        const rd = await waitListReady(w, res.how === 'unverändert' ? null : sigBefore);
+        w = { start: res.start, end: res.end };
+        const rd = await waitListReady(w, res.sigBefore);
         if (!state.running || gen !== state.gen) return;
         lastReadyUploads = rd.uploads || 0;
         if (!rd.ok) {
@@ -811,7 +858,7 @@
         const span = Math.round((w.end - w.start) / 864e5) + 1;
         if (isTruncated() && span > 1) {
           const mid = addDays(w.start, Math.floor(span / 2) - 1);
-          state.windows.splice(state.winIdx, 1, { start: addDays(mid, 1), end: w.end }, { start: w.start, end: mid });
+          state.windows.splice(state.winIdx, 1, { start: addDays(mid, 1), end: requestedEnd }, { start: w.start, end: mid });
           state.truncSeen++;
           log('   Mehr als 120 Matches im Zeitraum – teile ihn auf.');
           continue;
@@ -989,7 +1036,7 @@
     return false;
   }
 
-  function startRun(testMode) {
+  async function startRun(testMode) {
     if (state.running || state.active.size) return;
     const lock = GM_getValue('lock', null);
     if (lock && lock.id !== TAB_ID && now() - lock.t < 6000) {
@@ -1002,22 +1049,38 @@
       nextAt: 0, pauseUntil: 0, sleepUntil: 0, consecFails: 0, runOk: 0, runFail: 0, truncSeen: 0,
       stalls: 0, runStart: now(), openedTotal: 0, reloadsTotal: 0, lastHb: 0, firstRowCheckDone: false,
     });
-    state.gen++;
+    const gen = ++state.gen;
     queue.length = 0; // Nur die aktuelle Auswahl gehört zum neuen Lauf.
     state.waitingForPage = true;
     state.partialReason = '';
     state.missedDates = new Set();
-    progress();
-    startPass(1);
     const f0 = findRangeField();
     state.origRange = f0 ? normRange(fieldText(f0)) : null; // nach dem Lauf wiederherstellen
     state.rangeTouched = false;
-    const { found } = scan();
     GM_setValue('lock', { id: TAB_ID, t: now() });
+    progress();
     const what = testMode ? 'Test mit 1 Demo' : `Start – ${MODES[cfg.mode]?.label || 'Custom'}`;
+    ev('run_start', what, { version: VERSION, test: !!testMode, cfg: { ...cfg } });
+
+    if (cfg.autoRange || cfg.maxAgeDays > 0) {
+      const request = new AbortController();
+      state.clockRequest = request;
+      state.busy = true;
+      render();
+      wtimeout(() => request.abort(), 2500);
+      const clock = await readLeetifyClock(request.signal);
+      if (gen !== state.gen || !stillOwnsRun()) return;
+      state.clockRequest = null;
+      state.onlineClock = clock;
+      state.busy = false;
+      const today = ymd(today0());
+      log(clock ? `🕒 Leetify-Serverzeit: ${today} (Browser-Zeitzone).`
+        : `⚠️ Online-Zeitprüfung nicht verfügbar. Verwende Gerätezeit: ${today}.`);
+    }
+
+    startPass(1);
+    const found = onMatchesPage() ? scan().found : 0;
     log(`▶ ${what}${cfg.autoRange ? ` · Autopilot: letzte ${cfg.daysBack} Tage in ${state.windows.length} Schritten` : ` · ${found} sichtbar`}`);
-    const cfgCopy = { ...cfg };
-    ev('run_start', what, { version: VERSION, test: !!testMode, cfg: cfgCopy });
     render();
   }
 
@@ -1026,6 +1089,9 @@
     if (state.switching && findPicker()) closePicker();
     state.running = false;
     state.gen++;
+    state.clockRequest?.abort();
+    state.clockRequest = null;
+    state.onlineClock = null;
     state.busy = false;
     state.switching = false;
     state.paused = false;
@@ -1539,6 +1605,7 @@
     if (!state.running) return state.active.size ? `🔄 ${state.active.size} Tab(s) laufen noch` : 'Bereit';
     if (state.paused) return '⏸ Pausiert';
     if (!onMatchesPage()) return '↩ Zurück zur Match-Liste wechseln';
+    if (state.clockRequest) return '🕒 Prüfe Leetify-Serverzeit…';
     if (state.waitingForPage) return 'Warte auf Match-Liste…';
     if (state.partialReason) return 'Zeitraumsuche unvollständig · bearbeite sichtbare Demos';
     if (state.switching) return '📅 Stelle Zeitraum ein…';

@@ -42,6 +42,12 @@ API-Key, Steam64-ID und Profil liegen **nur lokal im Speicher von Tampermonkey**
 
 ## Changelog
 
+### 3.5.6
+- Beim Start fragt der Autopilot die Uhrzeit direkt bei Leetify ab und bestimmt daraus den aktuellen Tag in der Browser-Zeitzone. Falls die Online-Zeitprüfung scheitert, verwendet das Skript die Gerätezeit und meldet das im Log. Der Abruf der Serverzeit sendet keine Cookies.
+
+### 3.5.5
+- Der Autopilot setzt den ersten Suchzeitraum bei jedem Start bis zum aktuellen lokalen Kalendertag. Passende Leetify-Presets werden anhand des angewendeten Datumsbereichs geprüft. Im benutzerdefinierten Kalender wird der Endtag nach Auswahl des Starttags geprüft. Leetify-seitig ausgelassene Tage stehen im Abschlusslog.
+
 ### 3.5.4
 - Die Titelleiste zeigt die installierte Script-Version neben „Leetify Bulk Upload“, auch bei eingeklapptem Panel.
 
